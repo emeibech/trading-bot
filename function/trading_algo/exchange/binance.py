@@ -299,6 +299,11 @@ class BinanceRestAdapter(ExchangeAdapter):
             return float(cumm_quote) / float(executed_qty)
         return fallback_price
 
+    @staticmethod
+    def is_post_only_reject(exc: Exception) -> bool:
+        message = str(exc)
+        return "payload={'code': -5022" in message or '"code": -5022' in message
+
 
 class BinanceSpotAdapter(BinanceRestAdapter):
     @property

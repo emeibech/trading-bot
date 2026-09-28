@@ -740,108 +740,152 @@ class TradeOrchestrator:
                 fallback_price=fallback_price,
             )
 
-        book = self.adapter.get_book_ticker(self.symbol)
-        limit_price = self._post_only_limit_price(side=side, book=book)
-        limit_resp = self.adapter.place_limit_order(
+        deadline = time.monotonic() + self.config.live_limit_order_timeout_seconds
+        last_reject: Exception | None = None
+
+        while time.monotonic() < deadline:
+            if self._stop_requested.is_set():
+                return {
+                    "policy": "post_only_limit_aborted",
+                    "requested_qty": requested_qty,
+                    "executed_qty": 0.0,
+                    "avg_price": None,
+                    "status": "ABORTED",
+                    "exchange_response": None,
+                }
+
+            book = self.adapter.get_book_ticker(self.symbol)
+            limit_price = self._post_only_limit_price(side=side, book=book)
+
+            try:
+                limit_resp = self.adapter.place_limit_order(
+                    self.symbol,
+                    side,
+                    requested_qty,
+                    limit_price,
+                    reduce_only=reduce_only,
+                    post_only=True,
+                )
+            except Exception as exc:
+                if hasattr(
+                    self.adapter, "is_post_only_reject"
+                ) and self.adapter.is_post_only_reject(exc):
+                    last_reject = exc
+                    time.sleep(self.config.live_order_status_poll_seconds)
+                    continue
+                raise
+
+            order_id = int(limit_resp["orderId"])
+            self._active_limit_order = {
+                "order_id": order_id,
+                "side": side,
+                "quantity": requested_qty,
+                "reduce_only": reduce_only,
+                "price": limit_price,
+            }
+
+            final_limit_state = limit_resp
+
+            try:
+                while time.monotonic() < deadline:
+                    if self._stop_requested.is_set():
+                        break
+
+                    time.sleep(self.config.live_order_status_poll_seconds)
+                    final_limit_state = self.adapter.get_order(self.symbol, order_id)
+                    status = str(final_limit_state.get("status", "")).upper()
+
+                    if status == "FILLED":
+                        return self._single_order_execution(
+                            policy="post_only_limit",
+                            requested_qty=requested_qty,
+                            response=final_limit_state,
+                            fallback_price=limit_price,
+                        )
+
+                    if status in {"CANCELED", "EXPIRED", "REJECTED"}:
+                        break
+
+                cancel_resp = self.adapter.cancel_order(self.symbol, order_id)
+                final_limit_state = self.adapter.get_order(self.symbol, order_id)
+                limit_execution = self._single_order_execution(
+                    policy="post_only_limit_cancelled",
+                    requested_qty=requested_qty,
+                    response=final_limit_state,
+                    fallback_price=limit_price,
+                    exchange_response={
+                        "placement": limit_resp,
+                        "cancel": cancel_resp,
+                        "final": final_limit_state,
+                    },
+                )
+
+                if self._stop_requested.is_set():
+                    return limit_execution
+
+                remaining_qty = max(
+                    requested_qty - limit_execution["executed_qty"],
+                    0.0,
+                )
+                remaining_qty = floor_to_step(remaining_qty, self.rules.step_size)
+
+                if remaining_qty <= _EPSILON:
+                    return limit_execution
+
+                market_resp = self.adapter.place_market_order(
+                    self.symbol,
+                    side,
+                    remaining_qty,
+                    reduce_only=reduce_only,
+                )
+                market_execution = self._single_order_execution(
+                    policy="market_remainder",
+                    requested_qty=remaining_qty,
+                    response=market_resp,
+                    fallback_price=fallback_price,
+                )
+
+                total_executed = (
+                    limit_execution["executed_qty"] + market_execution["executed_qty"]
+                )
+                avg_price = self._weighted_avg_price(
+                    qty_a=limit_execution["executed_qty"],
+                    price_a=limit_execution["avg_price"],
+                    qty_b=market_execution["executed_qty"],
+                    price_b=market_execution["avg_price"],
+                )
+
+                return {
+                    "policy": "post_only_limit_then_market",
+                    "requested_qty": requested_qty,
+                    "executed_qty": total_executed,
+                    "avg_price": avg_price,
+                    "status": "FILLED"
+                    if total_executed + _EPSILON >= requested_qty
+                    else "PARTIALLY_FILLED",
+                    "exchange_response": {
+                        "limit": limit_execution["exchange_response"],
+                        "market_remainder": market_execution["exchange_response"],
+                    },
+                }
+            finally:
+                self._active_limit_order = None
+
+        market_resp = self.adapter.place_market_order(
             self.symbol,
             side,
             requested_qty,
-            limit_price,
             reduce_only=reduce_only,
-            post_only=True,
         )
-
-        order_id = int(limit_resp["orderId"])
-        self._active_limit_order = {
-            "order_id": order_id,
-            "side": side,
-            "quantity": requested_qty,
-            "reduce_only": reduce_only,
-            "price": limit_price,
-        }
-
-        deadline = time.monotonic() + self.config.live_limit_order_timeout_seconds
-        final_limit_state = limit_resp
-
-        try:
-            while time.monotonic() < deadline:
-                if self._stop_requested.is_set():
-                    break
-
-                time.sleep(self.config.live_order_status_poll_seconds)
-                final_limit_state = self.adapter.get_order(self.symbol, order_id)
-                if str(final_limit_state.get("status", "")).upper() == "FILLED":
-                    return self._single_order_execution(
-                        policy="post_only_limit",
-                        requested_qty=requested_qty,
-                        response=final_limit_state,
-                        fallback_price=limit_price,
-                    )
-
-            cancel_resp = self.adapter.cancel_order(self.symbol, order_id)
-            final_limit_state = self.adapter.get_order(self.symbol, order_id)
-            limit_execution = self._single_order_execution(
-                policy="post_only_limit_cancelled",
-                requested_qty=requested_qty,
-                response=final_limit_state,
-                fallback_price=limit_price,
-                exchange_response={
-                    "placement": limit_resp,
-                    "cancel": cancel_resp,
-                    "final": final_limit_state,
-                },
-            )
-
-            if self._stop_requested.is_set():
-                return limit_execution
-
-            remaining_qty = max(
-                requested_qty - limit_execution["executed_qty"],
-                0.0,
-            )
-            remaining_qty = floor_to_step(remaining_qty, self.rules.step_size)
-
-            if remaining_qty <= _EPSILON:
-                return limit_execution
-
-            market_resp = self.adapter.place_market_order(
-                self.symbol,
-                side,
-                remaining_qty,
-                reduce_only=reduce_only,
-            )
-            market_execution = self._single_order_execution(
-                policy="market_remainder",
-                requested_qty=remaining_qty,
-                response=market_resp,
-                fallback_price=fallback_price,
-            )
-
-            total_executed = (
-                limit_execution["executed_qty"] + market_execution["executed_qty"]
-            )
-            avg_price = self._weighted_avg_price(
-                qty_a=limit_execution["executed_qty"],
-                price_a=limit_execution["avg_price"],
-                qty_b=market_execution["executed_qty"],
-                price_b=market_execution["avg_price"],
-            )
-
-            return {
-                "policy": "post_only_limit_then_market",
-                "requested_qty": requested_qty,
-                "executed_qty": total_executed,
-                "avg_price": avg_price,
-                "status": "FILLED"
-                if total_executed + _EPSILON >= requested_qty
-                else "PARTIALLY_FILLED",
-                "exchange_response": {
-                    "limit": limit_execution["exchange_response"],
-                    "market_remainder": market_execution["exchange_response"],
-                },
-            }
-        finally:
-            self._active_limit_order = None
+        market_execution = self._single_order_execution(
+            policy="market_after_post_only_timeout",
+            requested_qty=requested_qty,
+            response=market_resp,
+            fallback_price=fallback_price,
+        )
+        if last_reject is not None:
+            market_execution["post_only_reject"] = str(last_reject)
+        return market_execution
 
     def _single_order_execution(
         self,
