@@ -1,0 +1,101 @@
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+
+
+@dataclass
+class AppConfig:
+    project_dir: Path
+    binance_api_key: str = ""
+    binance_api_secret: str = ""
+    mock_initial_balance: float = 100.0
+    fee_bps: float = 2.0
+    request_timeout_seconds: int = 30
+    testnet: bool = False
+
+    @classmethod
+    def from_env(cls, project_dir: str | Path | None = None) -> AppConfig:
+        return cls.from_mapping(os.environ, project_dir=project_dir)
+
+    @classmethod
+    def from_mapping(
+        cls,
+        mapping: Mapping[str, object],
+        project_dir: str | Path | None = None,
+    ) -> AppConfig:
+        return cls.from_values(
+            project_dir=project_dir,
+            binance_api_key=mapping.get("BINANCE_API_KEY"),
+            binance_api_secret=mapping.get("BINANCE_API_SECRET"),
+            mock_initial_balance=mapping.get("MOCK_INITIAL_BALANCE"),
+            fee_bps=mapping.get("FEE_BPS"),
+            request_timeout_seconds=mapping.get("REQUEST_TIMEOUT_SECONDS"),
+            testnet=mapping.get("BINANCE_TESTNET"),
+        )
+
+    @classmethod
+    def from_values(
+        cls,
+        project_dir: str | Path | None = None,
+        *,
+        binance_api_key: str | None = None,
+        binance_api_secret: str | None = None,
+        mock_initial_balance: float | str | None = None,
+        fee_bps: float | str | None = None,
+        request_timeout_seconds: int | str | None = None,
+        testnet: bool | str | None = None,
+    ) -> AppConfig:
+        return cls(
+            project_dir=cls._resolve_project_dir(project_dir),
+            binance_api_key=cls._value_or_env(binance_api_key, "BINANCE_API_KEY", ""),
+            binance_api_secret=cls._value_or_env(
+                binance_api_secret,
+                "BINANCE_API_SECRET",
+                "",
+            ),
+            mock_initial_balance=float(
+                cls._value_or_env(
+                    mock_initial_balance,
+                    "MOCK_INITIAL_BALANCE",
+                    "100",
+                )
+            ),
+            fee_bps=float(
+                cls._value_or_env(
+                    fee_bps,
+                    "FEE_BPS",
+                    "2",
+                )
+            ),
+            request_timeout_seconds=int(
+                cls._value_or_env(
+                    request_timeout_seconds,
+                    "REQUEST_TIMEOUT_SECONDS",
+                    "30",
+                )
+            ),
+            testnet=cls._parse_bool(
+                cls._value_or_env(
+                    testnet,
+                    "BINANCE_TESTNET",
+                    "false",
+                )
+            ),
+        )
+
+    @staticmethod
+    def _resolve_project_dir(project_dir: str | Path | None) -> Path:
+        return Path(project_dir or os.getcwd()).resolve()
+
+    @staticmethod
+    def _value_or_env(value: object | None, env_name: str, default: str) -> object:
+        return value if value is not None else os.getenv(env_name, default)
+
+    @staticmethod
+    def _parse_bool(value: bool | str) -> bool:
+        if isinstance(value, bool):
+            return value
+        return str(value).strip().lower() in {"1", "true", "yes", "on"}

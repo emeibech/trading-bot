@@ -1,0 +1,396 @@
+from __future__ import annotations
+
+import hashlib
+import hmac
+import time
+from typing import Any
+from urllib.parse import urlencode
+
+import numpy as np
+import pandas as pd
+import requests
+
+from ..config import AppConfig
+from ..models import MarketType, SymbolRules
+from ..utils import interval_to_ms, normalize_interval, now_ms
+from .base import ExchangeAdapter
+
+
+class BinanceRestAdapter(ExchangeAdapter):
+    def __init__(self, config: AppConfig) -> None:
+        self.config = config
+        self.session = requests.Session()
+        self._symbol_rules_cache: dict[str, SymbolRules] = {}
+
+    @property
+    def base_url(self) -> str:
+        raise NotImplementedError
+
+    @property
+    def klines_path(self) -> str:
+        raise NotImplementedError
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        params: dict[str, Any] | None = None,
+        signed: bool = False,
+        max_retries: int = 5,
+    ) -> Any:
+        params = {k: v for k, v in (params or {}).items() if v is not None}
+        headers = {}
+        if self.config.binance_api_key:
+            headers["X-MBX-APIKEY"] = self.config.binance_api_key
+
+        for attempt in range(max_retries):
+            p = dict(params)
+
+            if signed:
+                p["timestamp"] = now_ms()
+                query = urlencode(p, doseq=True)
+                signature = hmac.new(
+                    self.config.binance_api_secret.encode(),
+                    query.encode(),
+                    hashlib.sha256,
+                ).hexdigest()
+                p["signature"] = signature
+
+            url = f"{self.base_url}{path}"
+            resp = self.session.request(
+                method=method.upper(),
+                url=url,
+                params=p if method.upper() == "GET" else None,
+                data=p if method.upper() != "GET" else None,
+                headers=headers,
+                timeout=self.config.request_timeout_seconds,
+            )
+
+            if resp.status_code in (418, 429):
+                retry_after = int(resp.headers.get("Retry-After", "2"))
+                time.sleep(retry_after + 1)
+                continue
+
+            if 500 <= resp.status_code < 600:
+                time.sleep(min(2**attempt, 10))
+                continue
+
+            resp.raise_for_status()
+            return resp.json()
+
+        raise RuntimeError(f"Request failed after retries: {method} {path} {params}")
+
+    def get_last_price(self, symbol: str) -> float:
+        df = self.get_klines(symbol=symbol, interval="1m", limit=1)
+        if df.empty:
+            raise RuntimeError(f"No market price available for {symbol}")
+        return float(df.iloc[-1]["close"])
+
+    def get_klines(
+        self,
+        symbol: str,
+        interval: str,
+        start_time: int | None = None,
+        end_time: int | None = None,
+        limit: int = 1000,
+    ) -> pd.DataFrame:
+        payload = self._request(
+            "GET",
+            self.klines_path,
+            params={
+                "symbol": symbol,
+                "interval": normalize_interval(interval),
+                "startTime": start_time,
+                "endTime": end_time,
+                "limit": limit,
+            },
+            signed=False,
+        )
+
+        cols = [
+            "open_time",
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume",
+            "close_time",
+            "quote_asset_volume",
+            "num_trades",
+            "taker_buy_base_asset_volume",
+            "taker_buy_quote_asset_volume",
+            "ignore",
+        ]
+        df = pd.DataFrame(payload, columns=cols)
+        if df.empty:
+            return df
+
+        numeric = [
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume",
+            "quote_asset_volume",
+            "taker_buy_base_asset_volume",
+            "taker_buy_quote_asset_volume",
+        ]
+        for c in numeric:
+            df[c] = df[c].astype(float)
+
+        int_cols = ["open_time", "close_time", "num_trades"]
+        for c in int_cols:
+            df[c] = df[c].astype(np.int64)
+
+        return df
+
+    def get_recent_closed_klines(
+        self, symbol: str, interval: str, lookback: int = 500
+    ) -> pd.DataFrame:
+        df = self.get_klines(symbol=symbol, interval=interval, limit=lookback)
+        if df.empty:
+            return df
+        t = now_ms()
+        return df[df["close_time"] <= t].reset_index(drop=True)
+
+    def get_earliest_timestamp(self, symbol: str, interval: str) -> int:
+        df = self.get_klines(symbol=symbol, interval=interval, start_time=0, limit=1)
+        if df.empty:
+            raise RuntimeError(f"No historical data for {symbol}")
+        return int(df.iloc[0]["open_time"])
+
+    def get_historical_klines(
+        self,
+        symbol: str,
+        interval: str,
+        start_time: int | None = None,
+        end_time: int | None = None,
+        page_limit: int = 1000,
+        pause_seconds: float = 0.05,
+    ) -> pd.DataFrame:
+        start = (
+            start_time
+            if start_time is not None
+            else self.get_earliest_timestamp(symbol, interval)
+        )
+        end = end_time if end_time is not None else now_ms()
+        step_ms = interval_to_ms(interval)
+
+        parts: list[pd.DataFrame] = []
+        cursor = start
+
+        while cursor <= end:
+            batch = self.get_klines(
+                symbol=symbol,
+                interval=interval,
+                start_time=cursor,
+                end_time=end,
+                limit=page_limit,
+            )
+            if batch.empty:
+                break
+
+            parts.append(batch)
+            last_open = int(batch.iloc[-1]["open_time"])
+            next_cursor = last_open + step_ms
+
+            if next_cursor <= cursor:
+                break
+
+            cursor = next_cursor
+
+            if len(batch) < page_limit:
+                break
+
+            time.sleep(pause_seconds)
+
+        if not parts:
+            return pd.DataFrame()
+
+        out = pd.concat(parts, ignore_index=True)
+        out = (
+            out.drop_duplicates(subset=["open_time"])
+            .sort_values("open_time")
+            .reset_index(drop=True)
+        )
+        out = out[out["open_time"] <= end].reset_index(drop=True)
+        return out
+
+    @staticmethod
+    def _extract_symbol_rules(
+        symbol: str, base_asset: str, quote_asset: str, filters: list[dict[str, Any]]
+    ) -> SymbolRules:
+        step_size = 0.0
+        min_qty = 0.0
+        min_notional = 0.0
+
+        market_lot = next(
+            (f for f in filters if f["filterType"] == "MARKET_LOT_SIZE"), None
+        )
+        lot = next((f for f in filters if f["filterType"] == "LOT_SIZE"), None)
+        qty_filter = market_lot or lot
+        if qty_filter:
+            step_size = float(qty_filter.get("stepSize", 0))
+            min_qty = float(qty_filter.get("minQty", 0))
+
+        mn = next((f for f in filters if f["filterType"] == "MIN_NOTIONAL"), None)
+        if mn:
+            min_notional = float(mn.get("minNotional", 0))
+
+        notional = next((f for f in filters if f["filterType"] == "NOTIONAL"), None)
+        if notional and min_notional == 0:
+            min_notional = float(notional.get("minNotional", 0))
+
+        return SymbolRules(
+            symbol=symbol,
+            base_asset=base_asset,
+            quote_asset=quote_asset,
+            step_size=step_size,
+            min_qty=min_qty,
+            min_notional=min_notional,
+        )
+
+    @staticmethod
+    def parse_fill_price(
+        order_response: dict[str, Any], fallback_price: float
+    ) -> float:
+        fills = order_response.get("fills") or []
+        if fills:
+            qty_sum = sum(float(f["qty"]) for f in fills)
+            if qty_sum > 0:
+                total = sum(float(f["qty"]) * float(f["price"]) for f in fills)
+                return total / qty_sum
+
+        avg_price = order_response.get("avgPrice")
+        executed_qty = order_response.get("executedQty")
+        cumm_quote = order_response.get("cummulativeQuoteQty") or order_response.get(
+            "cumQuote"
+        )
+        if avg_price and float(avg_price) > 0:
+            return float(avg_price)
+        if executed_qty and cumm_quote and float(executed_qty) > 0:
+            return float(cumm_quote) / float(executed_qty)
+        return fallback_price
+
+
+class BinanceSpotAdapter(BinanceRestAdapter):
+    @property
+    def base_url(self) -> str:
+        return (
+            "https://testnet.binance.vision"
+            if self.config.testnet
+            else "https://api.binance.com"
+        )
+
+    @property
+    def klines_path(self) -> str:
+        return "/api/v3/klines"
+
+    def get_symbol_rules(self, symbol: str) -> SymbolRules:
+        if symbol in self._symbol_rules_cache:
+            return self._symbol_rules_cache[symbol]
+
+        payload = self._request(
+            "GET", "/api/v3/exchangeInfo", params={"symbol": symbol}
+        )
+        s = payload["symbols"][0]
+        rules = self._extract_symbol_rules(
+            s["symbol"], s["baseAsset"], s["quoteAsset"], s["filters"]
+        )
+        self._symbol_rules_cache[symbol] = rules
+        return rules
+
+    def get_quote_balance(self, quote_asset: str) -> float:
+        payload = self._request("GET", "/api/v3/account", signed=True)
+        for row in payload["balances"]:
+            if row["asset"] == quote_asset:
+                return float(row["free"])
+        return 0.0
+
+    def place_market_order(
+        self, symbol: str, side: str, quantity: float, reduce_only: bool = False
+    ) -> dict:
+        return self._request(
+            "POST",
+            "/api/v3/order",
+            params={
+                "symbol": symbol,
+                "side": side.upper(),
+                "type": "MARKET",
+                "quantity": quantity,
+                "newOrderRespType": "FULL",
+            },
+            signed=True,
+        )
+
+    def set_leverage(self, symbol: str, leverage: int) -> dict:
+        raise NotImplementedError("Leverage is not supported for spot")
+
+
+class BinanceUsdmFuturesAdapter(BinanceRestAdapter):
+    @property
+    def base_url(self) -> str:
+        return (
+            "https://testnet.binancefuture.com"
+            if self.config.testnet
+            else "https://fapi.binance.com"
+        )
+
+    @property
+    def klines_path(self) -> str:
+        return "/fapi/v1/klines"
+
+    def get_symbol_rules(self, symbol: str) -> SymbolRules:
+        if symbol in self._symbol_rules_cache:
+            return self._symbol_rules_cache[symbol]
+
+        payload = self._request("GET", "/fapi/v1/exchangeInfo")
+        s = next(x for x in payload["symbols"] if x["symbol"] == symbol)
+        rules = self._extract_symbol_rules(
+            s["symbol"], s["baseAsset"], s["quoteAsset"], s["filters"]
+        )
+        self._symbol_rules_cache[symbol] = rules
+        return rules
+
+    def get_quote_balance(self, quote_asset: str) -> float:
+        payload = self._request("GET", "/fapi/v2/balance", signed=True)
+        for row in payload:
+            if row["asset"] == quote_asset:
+                return float(row["availableBalance"])
+        return 0.0
+
+    def place_market_order(
+        self, symbol: str, side: str, quantity: float, reduce_only: bool = False
+    ) -> dict:
+        params = {
+            "symbol": symbol,
+            "side": side.upper(),
+            "type": "MARKET",
+            "quantity": quantity,
+        }
+        if reduce_only:
+            params["reduceOnly"] = "true"
+        return self._request("POST", "/fapi/v1/order", params=params, signed=True)
+
+    def set_leverage(self, symbol: str, leverage: int) -> dict:
+        if leverage < 1:
+            raise ValueError("leverage must be >= 1")
+        return self._request(
+            "POST",
+            "/fapi/v1/leverage",
+            params={
+                "symbol": symbol,
+                "leverage": int(leverage),
+            },
+            signed=True,
+        )
+
+
+def build_binance_adapter(
+    market_type: MarketType, config: AppConfig
+) -> BinanceRestAdapter:
+    if market_type == MarketType.SPOT:
+        return BinanceSpotAdapter(config)
+    if market_type == MarketType.USDM_FUTURES:
+        return BinanceUsdmFuturesAdapter(config)
+    raise NotImplementedError(f"Market type not implemented yet: {market_type.value}")
