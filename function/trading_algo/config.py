@@ -15,6 +15,9 @@ class AppConfig:
     fee_bps: float = 2.0
     request_timeout_seconds: int = 30
     testnet: bool = False
+    live_prefer_limit_orders: bool = True
+    live_limit_order_timeout_seconds: float = 10.0
+    live_order_status_poll_seconds: float = 0.5
 
     @classmethod
     def from_env(cls, project_dir: str | Path | None = None) -> AppConfig:
@@ -34,6 +37,13 @@ class AppConfig:
             fee_bps=mapping.get("FEE_BPS"),
             request_timeout_seconds=mapping.get("REQUEST_TIMEOUT_SECONDS"),
             testnet=mapping.get("BINANCE_TESTNET"),
+            live_prefer_limit_orders=mapping.get("LIVE_PREFER_LIMIT_ORDERS"),
+            live_limit_order_timeout_seconds=mapping.get(
+                "LIVE_LIMIT_ORDER_TIMEOUT_SECONDS"
+            ),
+            live_order_status_poll_seconds=mapping.get(
+                "LIVE_ORDER_STATUS_POLL_SECONDS"
+            ),
         )
 
     @classmethod
@@ -47,6 +57,9 @@ class AppConfig:
         fee_bps: float | str | None = None,
         request_timeout_seconds: int | str | None = None,
         testnet: bool | str | None = None,
+        live_prefer_limit_orders: bool | str | None = None,
+        live_limit_order_timeout_seconds: float | str | None = None,
+        live_order_status_poll_seconds: float | str | None = None,
     ) -> AppConfig:
         return cls(
             project_dir=cls._resolve_project_dir(project_dir),
@@ -82,6 +95,27 @@ class AppConfig:
                     testnet,
                     "BINANCE_TESTNET",
                     "false",
+                )
+            ),
+            live_prefer_limit_orders=cls._parse_bool(
+                cls._value_or_env(
+                    live_prefer_limit_orders,
+                    "LIVE_PREFER_LIMIT_ORDERS",
+                    "true",
+                )
+            ),
+            live_limit_order_timeout_seconds=float(
+                cls._value_or_env(
+                    live_limit_order_timeout_seconds,
+                    "LIVE_LIMIT_ORDER_TIMEOUT_SECONDS",
+                    "10",
+                )
+            ),
+            live_order_status_poll_seconds=float(
+                cls._value_or_env(
+                    live_order_status_poll_seconds,
+                    "LIVE_ORDER_STATUS_POLL_SECONDS",
+                    "0.5",
                 )
             ),
         )

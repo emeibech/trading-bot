@@ -14,7 +14,7 @@ from .orchestrator import TradeOrchestrator
 logger = logging.getLogger(__name__)
 
 _SESSION_TICK_GRACE_SECONDS = 2.0
-_THREAD_JOIN_TIMEOUT_SECONDS = 10.0
+_THREAD_JOIN_TIMEOUT_SECONDS = 20.0
 
 
 @dataclass
@@ -115,20 +115,21 @@ class ActiveTradingSessionManager:
                     },
                 }
             handle.stop_event.set()
+            handle.orchestrator.request_stop()
 
-        cancel_result = handle.orchestrator.cancel_active_position(
-            reason="session_cancelled"
-        )
         if handle.thread is not None:
             handle.thread.join(timeout=_THREAD_JOIN_TIMEOUT_SECONDS)
+
+        cancel_result = handle.orchestrator.cancel_active_trades(
+            reason="session_cancelled"
+        )
+        handle.end_reason = "cancelled"
 
         with self._lock:
             if self._active is handle and (
                 handle.thread is None or not handle.thread.is_alive()
             ):
                 self._active = None
-
-        handle.end_reason = "cancelled"
 
         return 200, {
             "mode": "cancel",
@@ -210,5 +211,6 @@ class ActiveTradingSessionManager:
             **tick,
         }
         logger.info(
-            "trading_session_tick %s", json.dumps(payload, default=str, sort_keys=True)
+            "trading_session_tick %s",
+            json.dumps(payload, default=str, sort_keys=True),
         )

@@ -11,9 +11,11 @@ import pandas as pd
 import requests
 
 from ..config import AppConfig
-from ..models import MarketType, SymbolRules
+from ..models import MarketType, Position, PositionSide, SymbolRules
 from ..utils import interval_to_ms, normalize_interval, now_ms
 from .base import ExchangeAdapter
+
+_EPSILON = 1e-12
 
 
 class BinanceRestAdapter(ExchangeAdapter):
@@ -75,7 +77,16 @@ class BinanceRestAdapter(ExchangeAdapter):
                 time.sleep(min(2**attempt, 10))
                 continue
 
-            resp.raise_for_status()
+            if resp.status_code >= 400:
+                try:
+                    payload = resp.json()
+                except Exception:  # noqa: BLE001
+                    payload = {"text": resp.text}
+                raise RuntimeError(
+                    f"Binance request failed: {method} {path} "
+                    f"status={resp.status_code} payload={payload}"
+                )
+
             return resp.json()
 
         raise RuntimeError(f"Request failed after retries: {method} {path} {params}")
@@ -85,6 +96,22 @@ class BinanceRestAdapter(ExchangeAdapter):
         if df.empty:
             raise RuntimeError(f"No market price available for {symbol}")
         return float(df.iloc[-1]["close"])
+
+    def get_book_ticker(self, symbol: str) -> dict[str, float]:
+        payload = self._request(
+            "GET",
+            self.book_ticker_path,
+            params={"symbol": symbol},
+            signed=False,
+        )
+        return {
+            "bid_price": float(payload["bidPrice"]),
+            "ask_price": float(payload["askPrice"]),
+        }
+
+    @property
+    def book_ticker_path(self) -> str:
+        raise NotImplementedError
 
     def get_klines(
         self,
@@ -286,6 +313,10 @@ class BinanceSpotAdapter(BinanceRestAdapter):
     def klines_path(self) -> str:
         return "/api/v3/klines"
 
+    @property
+    def book_ticker_path(self) -> str:
+        return "/api/v3/ticker/bookTicker"
+
     def get_symbol_rules(self, symbol: str) -> SymbolRules:
         if symbol in self._symbol_rules_cache:
             return self._symbol_rules_cache[symbol]
@@ -307,6 +338,9 @@ class BinanceSpotAdapter(BinanceRestAdapter):
                 return float(row["free"])
         return 0.0
 
+    def get_position(self, symbol: str) -> Position | None:
+        return None
+
     def place_market_order(
         self, symbol: str, side: str, quantity: float, reduce_only: bool = False
     ) -> dict:
@@ -320,6 +354,45 @@ class BinanceSpotAdapter(BinanceRestAdapter):
                 "quantity": quantity,
                 "newOrderRespType": "FULL",
             },
+            signed=True,
+        )
+
+    def place_limit_order(
+        self,
+        symbol: str,
+        side: str,
+        quantity: float,
+        price: float,
+        reduce_only: bool = False,
+        post_only: bool = True,
+    ) -> dict:
+        params = {
+            "symbol": symbol,
+            "side": side.upper(),
+            "quantity": quantity,
+            "price": price,
+            "newOrderRespType": "FULL",
+        }
+        if post_only:
+            params["type"] = "LIMIT_MAKER"
+        else:
+            params["type"] = "LIMIT"
+            params["timeInForce"] = "GTC"
+        return self._request("POST", "/api/v3/order", params=params, signed=True)
+
+    def get_order(self, symbol: str, order_id: int) -> dict:
+        return self._request(
+            "GET",
+            "/api/v3/order",
+            params={"symbol": symbol, "orderId": int(order_id)},
+            signed=True,
+        )
+
+    def cancel_order(self, symbol: str, order_id: int) -> dict:
+        return self._request(
+            "DELETE",
+            "/api/v3/order",
+            params={"symbol": symbol, "orderId": int(order_id)},
             signed=True,
         )
 
@@ -340,6 +413,10 @@ class BinanceUsdmFuturesAdapter(BinanceRestAdapter):
     def klines_path(self) -> str:
         return "/fapi/v1/klines"
 
+    @property
+    def book_ticker_path(self) -> str:
+        return "/fapi/v1/ticker/bookTicker"
+
     def get_symbol_rules(self, symbol: str) -> SymbolRules:
         if symbol in self._symbol_rules_cache:
             return self._symbol_rules_cache[symbol]
@@ -359,6 +436,58 @@ class BinanceUsdmFuturesAdapter(BinanceRestAdapter):
                 return float(row["availableBalance"])
         return 0.0
 
+    def get_position(self, symbol: str) -> Position | None:
+        payload = self._request(
+            "GET",
+            "/fapi/v3/positionRisk",
+            params={"symbol": symbol},
+            signed=True,
+        )
+        rows = payload if isinstance(payload, list) else [payload]
+        rows = [row for row in rows if row.get("symbol") == symbol]
+
+        if not rows:
+            return None
+
+        non_zero_rows = [
+            row
+            for row in rows
+            if abs(float(row.get("positionAmt", 0.0) or 0.0)) > _EPSILON
+        ]
+        if not non_zero_rows:
+            return None
+
+        hedge_rows = [
+            row
+            for row in rows
+            if str(row.get("positionSide", "BOTH")).upper() != "BOTH"
+        ]
+        if hedge_rows:
+            raise RuntimeError(
+                f"Hedge mode is not supported for live trading on {symbol}. "
+                "Expected one-way mode with a single BOTH position."
+            )
+
+        if len(non_zero_rows) > 1:
+            raise RuntimeError(
+                f"Expected at most one live position row for {symbol}, "
+                f"got {len(non_zero_rows)}."
+            )
+
+        row = non_zero_rows[0]
+        position_amt = float(row.get("positionAmt", 0.0) or 0.0)
+        entry_price = float(row.get("entryPrice", 0.0) or 0.0)
+        update_time = int(row.get("updateTime", 0) or 0)
+
+        return Position(
+            side=PositionSide.LONG if position_amt > 0 else PositionSide.SHORT,
+            qty=abs(position_amt),
+            entry_price=entry_price,
+            entry_time=update_time or now_ms(),
+            symbol=symbol,
+            market_type=MarketType.USDM_FUTURES,
+        )
+
     def place_market_order(
         self, symbol: str, side: str, quantity: float, reduce_only: bool = False
     ) -> dict:
@@ -371,6 +500,43 @@ class BinanceUsdmFuturesAdapter(BinanceRestAdapter):
         if reduce_only:
             params["reduceOnly"] = "true"
         return self._request("POST", "/fapi/v1/order", params=params, signed=True)
+
+    def place_limit_order(
+        self,
+        symbol: str,
+        side: str,
+        quantity: float,
+        price: float,
+        reduce_only: bool = False,
+        post_only: bool = True,
+    ) -> dict:
+        params = {
+            "symbol": symbol,
+            "side": side.upper(),
+            "type": "LIMIT",
+            "quantity": quantity,
+            "price": price,
+            "timeInForce": "GTX" if post_only else "GTC",
+        }
+        if reduce_only:
+            params["reduceOnly"] = "true"
+        return self._request("POST", "/fapi/v1/order", params=params, signed=True)
+
+    def get_order(self, symbol: str, order_id: int) -> dict:
+        return self._request(
+            "GET",
+            "/fapi/v1/order",
+            params={"symbol": symbol, "orderId": int(order_id)},
+            signed=True,
+        )
+
+    def cancel_order(self, symbol: str, order_id: int) -> dict:
+        return self._request(
+            "DELETE",
+            "/fapi/v1/order",
+            params={"symbol": symbol, "orderId": int(order_id)},
+            signed=True,
+        )
 
     def set_leverage(self, symbol: str, leverage: int) -> dict:
         if leverage < 1:

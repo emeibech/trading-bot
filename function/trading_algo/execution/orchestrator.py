@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from typing import Any
 
 import pandas as pd
@@ -21,7 +22,9 @@ from ..models import (
 )
 from ..storage.session_store import SessionStore
 from ..strategies.base import Strategy
-from ..utils import normalize_interval, now_ms, utc_now_iso
+from ..utils import floor_to_step, normalize_interval, now_ms, utc_now_iso
+
+_EPSILON = 1e-12
 
 
 class TradeOrchestrator:
@@ -49,6 +52,8 @@ class TradeOrchestrator:
         self.leverage = int(leverage)
         self.rules = self.adapter.get_symbol_rules(symbol)
         self._lock = threading.RLock()
+        self._stop_requested = threading.Event()
+        self._active_limit_order: dict[str, Any] | None = None
 
         if self.market_type == MarketType.SPOT and self.leverage != 1:
             raise ValueError("leverage only applies to futures")
@@ -91,8 +96,10 @@ class TradeOrchestrator:
                     }
                 )
 
-            balance = self.adapter.get_quote_balance(self.rules.quote_asset)
-            self.session.update_state(balance_quote=balance)
+            self._sync_live_position_from_exchange()
+
+    def request_stop(self) -> None:
+        self._stop_requested.set()
 
     def session_metadata(self) -> dict[str, Any]:
         with self._lock:
@@ -179,15 +186,17 @@ class TradeOrchestrator:
                 balance=balance,
             )
 
-    def cancel_active_position(self, reason: str) -> dict[str, Any]:
+    def cancel_active_trades(self, reason: str) -> dict[str, Any]:
         with self._lock:
-            state = self.session.get_state()
+            self._stop_requested.set()
+            canceled_order = self._cancel_active_limit_order_locked(reason=reason)
             prior_position = self.position.to_dict() if self.position else None
 
             if self.position is None:
-                balance = state.get("balance_quote")
+                balance = self.session.get_state().get("balance_quote")
                 result = {
                     "closed_position": False,
+                    "cancelled_open_order": canceled_order,
                     "reason": reason,
                     "position": None,
                     "balance_quote": balance,
@@ -196,52 +205,18 @@ class TradeOrchestrator:
                     {
                         "ts": utc_now_iso(),
                         "type": "session_cancelled",
-                        "reason": reason,
-                        "closed_position": False,
-                        "position": None,
-                        "balance_quote": balance,
+                        **result,
                     }
                 )
                 return result
 
-            exit_price = self.adapter.get_last_price(self.symbol)
-            exit_time = now_ms()
-            action_kind = (
-                ActionKind.EXIT_LONG
-                if self.position.side == PositionSide.LONG
-                else ActionKind.EXIT_SHORT
-            )
-            action = StrategyAction(
-                kind=action_kind,
-                reason=reason,
-                signal=Signal.HOLD,
-                timestamp=exit_time,
-                close_price=exit_price,
-                momentum=None,
-                buy_level=None,
-                sell_level=None,
-            )
-            row = pd.Series(
-                {
-                    "open_time": exit_time,
-                    "close_time": exit_time,
-                    "close": exit_price,
-                }
-            )
-            self._execute_action(action, row)
-
-            balance = self._current_balance(exit_price)
-            self.session.update_state(
-                balance_quote=balance,
-                position=None,
-            )
+            close_result = self._close_position_immediately_locked(reason=reason)
             result = {
                 "closed_position": True,
+                "cancelled_open_order": canceled_order,
                 "reason": reason,
-                "closed_at": exit_time,
-                "exit_price": exit_price,
                 "prior_position": prior_position,
-                "balance_quote": balance,
+                **close_result,
             }
             self.session.append_event(
                 {
@@ -276,6 +251,31 @@ class TradeOrchestrator:
             momentum=tick["momentum"],
             buy_level=tick["buy_level"],
             sell_level=tick["sell_level"],
+        )
+
+    def _sync_live_position_from_exchange(self) -> None:
+        if self.mode != Mode.LIVE:
+            return
+
+        balance = self.adapter.get_quote_balance(self.rules.quote_asset)
+        live_position = self.adapter.get_position(self.symbol)
+        previous_position = self.position.to_dict() if self.position else None
+
+        self.position = live_position
+        self.session.update_state(
+            balance_quote=balance,
+            position=self.position.to_dict() if self.position else None,
+        )
+        self.session.append_event(
+            {
+                "ts": utc_now_iso(),
+                "type": "live_position_synchronized",
+                "symbol": self.symbol,
+                "market_type": self.market_type.value,
+                "previous_session_position": previous_position,
+                "exchange_position": self.position.to_dict() if self.position else None,
+                "balance_quote": balance,
+            }
         )
 
     def _tick_result(
@@ -387,6 +387,7 @@ class TradeOrchestrator:
                         "qty": qty,
                         "entry_price": price,
                         "fee": fee,
+                        "execution_policy": "mock_immediate",
                         "position": self.position.to_dict(),
                         "balance_quote": self.paper.equity(price),
                     }
@@ -394,13 +395,28 @@ class TradeOrchestrator:
                 return
 
             if self.mode == Mode.LIVE:
-                resp = self.adapter.place_market_order(
-                    self.symbol, "BUY", qty, reduce_only=False
+                execution = self._execute_live_order(
+                    side="BUY",
+                    quantity=qty,
+                    fallback_price=price,
+                    reduce_only=False,
                 )
-                fill_price = self.adapter.parse_fill_price(resp, price)
+                executed_qty = execution["executed_qty"]
+                if executed_qty <= _EPSILON:
+                    self.session.append_event(
+                        {
+                            **event_base,
+                            "type": "ignored",
+                            "message": "entry_not_filled",
+                            "execution": execution,
+                        }
+                    )
+                    return
+
+                fill_price = execution["avg_price"] or price
                 self.position = Position(
                     side=PositionSide.LONG,
-                    qty=float(resp.get("executedQty", qty)),
+                    qty=executed_qty,
                     entry_price=fill_price,
                     entry_time=int(row["close_time"]),
                     symbol=self.symbol,
@@ -411,9 +427,9 @@ class TradeOrchestrator:
                         **event_base,
                         "type": "entry",
                         "side": "long",
-                        "qty": self.position.qty,
+                        "qty": executed_qty,
                         "entry_price": fill_price,
-                        "exchange_response": resp,
+                        "execution": execution,
                         "position": self.position.to_dict(),
                         "balance_quote": self.adapter.get_quote_balance(
                             self.rules.quote_asset
@@ -457,6 +473,7 @@ class TradeOrchestrator:
                         "qty": qty,
                         "entry_price": price,
                         "fee": fee,
+                        "execution_policy": "mock_immediate",
                         "position": self.position.to_dict(),
                         "balance_quote": self.paper.equity(price),
                     }
@@ -464,11 +481,25 @@ class TradeOrchestrator:
                 return
 
             if self.mode == Mode.LIVE:
-                resp = self.adapter.place_market_order(
-                    self.symbol, "SELL", qty, reduce_only=False
+                execution = self._execute_live_order(
+                    side="SELL",
+                    quantity=qty,
+                    fallback_price=price,
+                    reduce_only=False,
                 )
-                fill_price = self.adapter.parse_fill_price(resp, price)
-                executed_qty = float(resp.get("executedQty", qty) or qty)
+                executed_qty = execution["executed_qty"]
+                if executed_qty <= _EPSILON:
+                    self.session.append_event(
+                        {
+                            **event_base,
+                            "type": "ignored",
+                            "message": "entry_not_filled",
+                            "execution": execution,
+                        }
+                    )
+                    return
+
+                fill_price = execution["avg_price"] or price
                 self.position = Position(
                     side=PositionSide.SHORT,
                     qty=executed_qty,
@@ -484,7 +515,7 @@ class TradeOrchestrator:
                         "side": "short",
                         "qty": executed_qty,
                         "entry_price": fill_price,
-                        "exchange_response": resp,
+                        "execution": execution,
                         "position": self.position.to_dict(),
                         "balance_quote": self.adapter.get_quote_balance(
                             self.rules.quote_asset
@@ -504,7 +535,8 @@ class TradeOrchestrator:
                 )
                 return
 
-            qty = self.position.qty
+            current_position = self.position
+            qty = current_position.qty
 
             if self.mode == Mode.MOCK and self.paper:
                 realized_pnl, fee = self.paper.close_position(
@@ -520,30 +552,62 @@ class TradeOrchestrator:
                         "exit_price": price,
                         "fee": fee,
                         "realized_pnl": realized_pnl,
+                        "execution_policy": "mock_immediate",
                         "balance_quote": self.paper.equity(price),
                     }
                 )
                 return
 
             if self.mode == Mode.LIVE:
-                resp = self.adapter.place_market_order(
-                    self.symbol,
-                    "SELL",
-                    qty,
+                execution = self._execute_live_order(
+                    side="SELL",
+                    quantity=qty,
+                    fallback_price=price,
                     reduce_only=(self.market_type != MarketType.SPOT),
                 )
-                fill_price = self.adapter.parse_fill_price(resp, price)
-                realized_pnl = (fill_price - self.position.entry_price) * qty
-                self.position = None
+                executed_qty = execution["executed_qty"]
+                if executed_qty <= _EPSILON:
+                    self.session.append_event(
+                        {
+                            **event_base,
+                            "type": "ignored",
+                            "message": "exit_not_filled",
+                            "execution": execution,
+                            "position": self.position.to_dict(),
+                        }
+                    )
+                    return
+
+                fill_price = execution["avg_price"] or price
+                realized_pnl = (
+                    fill_price - current_position.entry_price
+                ) * executed_qty
+                remaining_qty = max(qty - executed_qty, 0.0)
+
+                if remaining_qty <= _EPSILON:
+                    self.position = None
+                else:
+                    self.position = Position(
+                        side=current_position.side,
+                        qty=remaining_qty,
+                        entry_price=current_position.entry_price,
+                        entry_time=current_position.entry_time,
+                        symbol=current_position.symbol,
+                        market_type=current_position.market_type,
+                    )
+
                 self.session.append_event(
                     {
                         **event_base,
                         "type": "exit",
                         "side": "long",
-                        "qty": qty,
+                        "qty": executed_qty,
                         "exit_price": fill_price,
                         "realized_pnl": realized_pnl,
-                        "exchange_response": resp,
+                        "execution": execution,
+                        "remaining_position": self.position.to_dict()
+                        if self.position
+                        else None,
                         "balance_quote": self.adapter.get_quote_balance(
                             self.rules.quote_asset
                         ),
@@ -562,7 +626,8 @@ class TradeOrchestrator:
                 )
                 return
 
-            qty = self.position.qty
+            current_position = self.position
+            qty = current_position.qty
 
             if self.mode == Mode.MOCK and self.paper:
                 realized_pnl, fee = self.paper.close_position(
@@ -578,30 +643,368 @@ class TradeOrchestrator:
                         "exit_price": price,
                         "fee": fee,
                         "realized_pnl": realized_pnl,
+                        "execution_policy": "mock_immediate",
                         "balance_quote": self.paper.equity(price),
                     }
                 )
                 return
 
             if self.mode == Mode.LIVE:
-                resp = self.adapter.place_market_order(
-                    self.symbol, "BUY", qty, reduce_only=True
+                execution = self._execute_live_order(
+                    side="BUY",
+                    quantity=qty,
+                    fallback_price=price,
+                    reduce_only=True,
                 )
-                fill_price = self.adapter.parse_fill_price(resp, price)
-                realized_pnl = (self.position.entry_price - fill_price) * qty
-                self.position = None
+                executed_qty = execution["executed_qty"]
+                if executed_qty <= _EPSILON:
+                    self.session.append_event(
+                        {
+                            **event_base,
+                            "type": "ignored",
+                            "message": "exit_not_filled",
+                            "execution": execution,
+                            "position": self.position.to_dict(),
+                        }
+                    )
+                    return
+
+                fill_price = execution["avg_price"] or price
+                realized_pnl = (
+                    current_position.entry_price - fill_price
+                ) * executed_qty
+                remaining_qty = max(qty - executed_qty, 0.0)
+
+                if remaining_qty <= _EPSILON:
+                    self.position = None
+                else:
+                    self.position = Position(
+                        side=current_position.side,
+                        qty=remaining_qty,
+                        entry_price=current_position.entry_price,
+                        entry_time=current_position.entry_time,
+                        symbol=current_position.symbol,
+                        market_type=current_position.market_type,
+                    )
+
                 self.session.append_event(
                     {
                         **event_base,
                         "type": "exit",
                         "side": "short",
-                        "qty": qty,
+                        "qty": executed_qty,
                         "exit_price": fill_price,
                         "realized_pnl": realized_pnl,
-                        "exchange_response": resp,
+                        "execution": execution,
+                        "remaining_position": self.position.to_dict()
+                        if self.position
+                        else None,
                         "balance_quote": self.adapter.get_quote_balance(
                             self.rules.quote_asset
                         ),
                     }
                 )
                 return
+
+    def _execute_live_order(
+        self,
+        *,
+        side: str,
+        quantity: float,
+        fallback_price: float,
+        reduce_only: bool,
+    ) -> dict[str, Any]:
+        requested_qty = float(quantity)
+
+        if requested_qty <= _EPSILON:
+            return {
+                "policy": "noop",
+                "requested_qty": requested_qty,
+                "executed_qty": 0.0,
+                "avg_price": None,
+                "status": "ZERO_QTY",
+                "exchange_response": None,
+            }
+
+        if not self.config.live_prefer_limit_orders:
+            market_resp = self.adapter.place_market_order(
+                self.symbol,
+                side,
+                requested_qty,
+                reduce_only=reduce_only,
+            )
+            return self._single_order_execution(
+                policy="market",
+                requested_qty=requested_qty,
+                response=market_resp,
+                fallback_price=fallback_price,
+            )
+
+        book = self.adapter.get_book_ticker(self.symbol)
+        limit_price = self._post_only_limit_price(side=side, book=book)
+        limit_resp = self.adapter.place_limit_order(
+            self.symbol,
+            side,
+            requested_qty,
+            limit_price,
+            reduce_only=reduce_only,
+            post_only=True,
+        )
+
+        order_id = int(limit_resp["orderId"])
+        self._active_limit_order = {
+            "order_id": order_id,
+            "side": side,
+            "quantity": requested_qty,
+            "reduce_only": reduce_only,
+            "price": limit_price,
+        }
+
+        deadline = time.monotonic() + self.config.live_limit_order_timeout_seconds
+        final_limit_state = limit_resp
+
+        try:
+            while time.monotonic() < deadline:
+                if self._stop_requested.is_set():
+                    break
+
+                time.sleep(self.config.live_order_status_poll_seconds)
+                final_limit_state = self.adapter.get_order(self.symbol, order_id)
+                if str(final_limit_state.get("status", "")).upper() == "FILLED":
+                    return self._single_order_execution(
+                        policy="post_only_limit",
+                        requested_qty=requested_qty,
+                        response=final_limit_state,
+                        fallback_price=limit_price,
+                    )
+
+            cancel_resp = self.adapter.cancel_order(self.symbol, order_id)
+            final_limit_state = self.adapter.get_order(self.symbol, order_id)
+            limit_execution = self._single_order_execution(
+                policy="post_only_limit_cancelled",
+                requested_qty=requested_qty,
+                response=final_limit_state,
+                fallback_price=limit_price,
+                exchange_response={
+                    "placement": limit_resp,
+                    "cancel": cancel_resp,
+                    "final": final_limit_state,
+                },
+            )
+
+            if self._stop_requested.is_set():
+                return limit_execution
+
+            remaining_qty = max(
+                requested_qty - limit_execution["executed_qty"],
+                0.0,
+            )
+            remaining_qty = floor_to_step(remaining_qty, self.rules.step_size)
+
+            if remaining_qty <= _EPSILON:
+                return limit_execution
+
+            market_resp = self.adapter.place_market_order(
+                self.symbol,
+                side,
+                remaining_qty,
+                reduce_only=reduce_only,
+            )
+            market_execution = self._single_order_execution(
+                policy="market_remainder",
+                requested_qty=remaining_qty,
+                response=market_resp,
+                fallback_price=fallback_price,
+            )
+
+            total_executed = (
+                limit_execution["executed_qty"] + market_execution["executed_qty"]
+            )
+            avg_price = self._weighted_avg_price(
+                qty_a=limit_execution["executed_qty"],
+                price_a=limit_execution["avg_price"],
+                qty_b=market_execution["executed_qty"],
+                price_b=market_execution["avg_price"],
+            )
+
+            return {
+                "policy": "post_only_limit_then_market",
+                "requested_qty": requested_qty,
+                "executed_qty": total_executed,
+                "avg_price": avg_price,
+                "status": "FILLED"
+                if total_executed + _EPSILON >= requested_qty
+                else "PARTIALLY_FILLED",
+                "exchange_response": {
+                    "limit": limit_execution["exchange_response"],
+                    "market_remainder": market_execution["exchange_response"],
+                },
+            }
+        finally:
+            self._active_limit_order = None
+
+    def _single_order_execution(
+        self,
+        *,
+        policy: str,
+        requested_qty: float,
+        response: dict[str, Any],
+        fallback_price: float,
+        exchange_response: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        executed_qty = float(response.get("executedQty", 0.0) or 0.0)
+        avg_price = (
+            self.adapter.parse_fill_price(response, fallback_price)
+            if executed_qty > _EPSILON
+            else None
+        )
+        return {
+            "policy": policy,
+            "requested_qty": requested_qty,
+            "executed_qty": executed_qty,
+            "avg_price": avg_price,
+            "status": str(response.get("status", "UNKNOWN")).upper(),
+            "exchange_response": exchange_response if exchange_response else response,
+        }
+
+    @staticmethod
+    def _weighted_avg_price(
+        *,
+        qty_a: float,
+        price_a: float | None,
+        qty_b: float,
+        price_b: float | None,
+    ) -> float | None:
+        total_qty = qty_a + qty_b
+        if total_qty <= _EPSILON:
+            return None
+        total_value = 0.0
+        if qty_a > _EPSILON and price_a is not None:
+            total_value += qty_a * price_a
+        if qty_b > _EPSILON and price_b is not None:
+            total_value += qty_b * price_b
+        return total_value / total_qty if total_value > 0 else None
+
+    def _post_only_limit_price(self, *, side: str, book: dict[str, float]) -> float:
+        side_upper = side.upper()
+        if side_upper == "BUY":
+            return float(book["bid_price"])
+        if side_upper == "SELL":
+            return float(book["ask_price"])
+        raise ValueError(f"Unsupported side: {side}")
+
+    def _cancel_active_limit_order_locked(self, reason: str) -> dict[str, Any] | None:
+        if self.mode != Mode.LIVE or not self._active_limit_order:
+            return None
+
+        order = dict(self._active_limit_order)
+        cancel_resp = self.adapter.cancel_order(self.symbol, int(order["order_id"]))
+        final_state = self.adapter.get_order(self.symbol, int(order["order_id"]))
+        self._active_limit_order = None
+
+        event = {
+            "ts": utc_now_iso(),
+            "type": "open_limit_order_cancelled",
+            "reason": reason,
+            "symbol": self.symbol,
+            "order_id": order["order_id"],
+            "side": order["side"],
+            "requested_qty": order["quantity"],
+            "reduce_only": order["reduce_only"],
+            "price": order["price"],
+            "cancel_response": cancel_resp,
+            "final_state": final_state,
+        }
+        self.session.append_event(event)
+        return event
+
+    def _close_position_immediately_locked(self, reason: str) -> dict[str, Any]:
+        exit_price = self.adapter.get_last_price(self.symbol)
+        balance_before = self.session.get_state().get("balance_quote")
+
+        if self.mode == Mode.MOCK and self.paper:
+            if self.position is None:
+                return {
+                    "exit_price": exit_price,
+                    "balance_quote": balance_before,
+                    "execution": None,
+                }
+
+            realized_pnl, fee = self.paper.close_position(exit_price, now_ms())
+            self.position = None
+            balance = self.paper.equity(exit_price)
+            self.session.update_state(balance_quote=balance, position=None)
+            return {
+                "exit_price": exit_price,
+                "balance_quote": balance,
+                "realized_pnl": realized_pnl,
+                "fee": fee,
+                "execution": {
+                    "policy": "cancel_market_close_mock",
+                    "requested_qty": None,
+                    "executed_qty": None,
+                    "avg_price": exit_price,
+                    "status": "FILLED",
+                },
+            }
+
+        if self.mode == Mode.LIVE:
+            if self.position is None:
+                return {
+                    "exit_price": exit_price,
+                    "balance_quote": balance_before,
+                    "execution": None,
+                }
+
+            position = self.position
+            side = "SELL" if position.side == PositionSide.LONG else "BUY"
+            resp = self.adapter.place_market_order(
+                self.symbol,
+                side,
+                position.qty,
+                reduce_only=(self.market_type != MarketType.SPOT),
+            )
+            execution = self._single_order_execution(
+                policy="cancel_market_close",
+                requested_qty=position.qty,
+                response=resp,
+                fallback_price=exit_price,
+            )
+            executed_qty = execution["executed_qty"]
+            fill_price = execution["avg_price"] or exit_price
+
+            if position.side == PositionSide.LONG:
+                realized_pnl = (fill_price - position.entry_price) * executed_qty
+            else:
+                realized_pnl = (position.entry_price - fill_price) * executed_qty
+
+            remaining_qty = max(position.qty - executed_qty, 0.0)
+            if remaining_qty <= _EPSILON:
+                self.position = None
+            else:
+                self.position = Position(
+                    side=position.side,
+                    qty=remaining_qty,
+                    entry_price=position.entry_price,
+                    entry_time=position.entry_time,
+                    symbol=position.symbol,
+                    market_type=position.market_type,
+                )
+
+            balance = self.adapter.get_quote_balance(self.rules.quote_asset)
+            self.session.update_state(
+                balance_quote=balance,
+                position=self.position.to_dict() if self.position else None,
+            )
+
+            return {
+                "exit_price": fill_price,
+                "balance_quote": balance,
+                "realized_pnl": realized_pnl,
+                "execution": execution,
+                "remaining_position": self.position.to_dict()
+                if self.position
+                else None,
+            }
+
+        raise RuntimeError("Unsupported mode for immediate close")

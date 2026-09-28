@@ -4,7 +4,7 @@ from abc import ABC, abstractmethod
 
 import pandas as pd
 
-from ..models import SymbolRules
+from ..models import Position, SymbolRules
 
 
 class ExchangeAdapter(ABC):
@@ -27,17 +27,45 @@ class ExchangeAdapter(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def get_position(self, symbol: str) -> Position | None:
+        raise NotImplementedError
+
+    @abstractmethod
     def place_market_order(
         self, symbol: str, side: str, quantity: float, reduce_only: bool = False
     ) -> dict:
         raise NotImplementedError
 
     @abstractmethod
-    def set_leverage(self, symbol: str, leverage: int) -> dict:
+    def place_limit_order(
+        self,
+        symbol: str,
+        side: str,
+        quantity: float,
+        price: float,
+        reduce_only: bool = False,
+        post_only: bool = True,
+    ) -> dict:
+        raise NotImplementedError
+
+    @abstractmethod
+    def get_order(self, symbol: str, order_id: int) -> dict:
+        raise NotImplementedError
+
+    @abstractmethod
+    def cancel_order(self, symbol: str, order_id: int) -> dict:
+        raise NotImplementedError
+
+    @abstractmethod
+    def get_book_ticker(self, symbol: str) -> dict[str, float]:
         raise NotImplementedError
 
     @abstractmethod
     def get_last_price(self, symbol: str) -> float:
+        raise NotImplementedError
+
+    @abstractmethod
+    def set_leverage(self, symbol: str, leverage: int) -> dict:
         raise NotImplementedError
 
     @abstractmethod
