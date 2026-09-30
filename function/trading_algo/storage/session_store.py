@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import threading
 import uuid
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -30,30 +31,46 @@ class SessionStore:
         self.path = self.dir / f"{self.session_id}.json"
 
         if not self.path.exists():
-            payload = {
-                "session_id": self.session_id,
-                "created_at": utc_now_iso(),
-                "mode": mode.value,
-                "market_type": market_type.value,
-                "symbol": symbol,
-                "interval": interval,
-                "strategy_name": strategy_name,
-                "state": {
-                    "last_processed_open_time": None,
-                    "balance_quote": None,
-                    "position": None,
-                },
-                "events": [],
-            }
-            self._write(payload)
+            self._write(
+                {
+                    "session_id": self.session_id,
+                    "created_at": utc_now_iso(),
+                    "mode": mode.value,
+                    "market_type": market_type.value,
+                    "symbol": symbol,
+                    "interval": interval,
+                    "strategy_name": strategy_name,
+                    "state": {
+                        "last_processed_open_time": None,
+                        "balance_quote": None,
+                        "position": None,
+                    },
+                    "events": [],
+                }
+            )
+
+    @staticmethod
+    def _json_default(value: Any) -> str:
+        # Dates are persisted as ISO 8601 strings; datetime offsets are preserved.
+        if isinstance(value, (datetime, date)):
+            return value.isoformat()
+
+        raise TypeError(
+            f"Object of type {type(value).__name__} is not JSON serializable"
+        )
 
     def _read(self) -> dict[str, Any]:
         with self._lock:
-            return json.loads(self.path.read_text())
+            return json.loads(self.path.read_text(encoding="utf-8"))
 
     def _write(self, payload: dict[str, Any]) -> None:
         with self._lock:
-            self.path.write_text(json.dumps(payload, indent=2))
+            serialized = json.dumps(
+                payload,
+                indent=2,
+                default=self._json_default,
+            )
+            self.path.write_text(serialized, encoding="utf-8")
 
     def get_state(self) -> dict[str, Any]:
         return self._read()["state"]
@@ -75,17 +92,17 @@ class SessionStore:
 
     def update_state(self, **kwargs: Any) -> None:
         with self._lock:
-            payload = json.loads(self.path.read_text())
+            payload = self._read()
             payload["state"].update(kwargs)
             payload["updated_at"] = utc_now_iso()
-            self.path.write_text(json.dumps(payload, indent=2))
+            self._write(payload)
 
     def append_event(self, event: dict[str, Any]) -> None:
         with self._lock:
-            payload = json.loads(self.path.read_text())
+            payload = self._read()
             payload["events"].append(event)
             payload["updated_at"] = utc_now_iso()
-            self.path.write_text(json.dumps(payload, indent=2))
+            self._write(payload)
 
     def session_file(self) -> Path:
         return self.path

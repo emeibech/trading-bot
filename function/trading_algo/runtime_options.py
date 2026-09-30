@@ -5,15 +5,37 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from .models import SizeMode, SizingSpec
+from .backtesting.date_range import BacktestDateRange, BacktestInterval
+from .models import MarketType, SizeMode, SizingSpec
 from .strategies.base import Strategy
 from .strategies.sqzmom_reversal import SqzMomReversalStrategy
+from .utils import interval_to_ms, normalize_interval
 
 _DEFAULT_BACKTEST_START_DATE = "2026-08-01"
 _DEFAULT_BACKTEST_END_DATE = "2026-09-28"
-_DEFAULT_SIZING = SizingSpec(mode=SizeMode.BASE_QTY, value=0.3)
 _DEFAULT_STRATEGY_KEY = "SqzMomReversalStrategy"
-_RESERVED_TOP_LEVEL_KEYS = {"backtester_args", "sizing_spec"}
+
+_DEFAULT_SYMBOL = "ETHUSDC"
+_DEFAULT_LEVERAGE = 10
+_DEFAULT_INTERVAL = "15m"
+_DEFAULT_MARKET_TYPE = MarketType.USDM_FUTURES
+_DEFAULT_SIZE_MODE = SizeMode.BASE_QTY
+_DEFAULT_SIZE_VALUE = 0.3
+
+_SUPPORTED_MARKET_TYPES = {
+    MarketType.SPOT,
+    MarketType.USDM_FUTURES,
+}
+
+_RESERVED_TOP_LEVEL_KEYS = {
+    "backtester_args",
+    "backtest_interval",
+    "sizing_spec",
+    "symbol",
+    "leverage",
+    "interval",
+    "market_type",
+}
 
 
 @dataclass(frozen=True)
@@ -23,12 +45,12 @@ class StrategyRegistration:
 
 
 STRATEGY_REGISTRY: dict[str, StrategyRegistration] = {
-    "SqzMomReversalStrategy": StrategyRegistration(
+    SqzMomReversalStrategy.__name__: StrategyRegistration(
         strategy_cls=SqzMomReversalStrategy,
         default_params={
             "stop_loss_pct": 0.045,
             "take_profit_pct": 0.0,
-            "retrace_frac": 0.17,
+            "retrace_frac": 0.13,
         },
     ),
 }
@@ -40,10 +62,18 @@ class RunOptions:
     strategy_params: dict[str, Any]
     sizing: SizingSpec
     backtester_args: dict[str, Any]
+    symbol: str
+    leverage: int
+    interval: str
+    market_type: MarketType
+    backtest_interval: BacktestInterval | None = None
 
     def build_strategy(self) -> Strategy:
         registration = STRATEGY_REGISTRY[self.strategy_key]
-        params = {**registration.default_params, **self.strategy_params}
+        params = {
+            **registration.default_params,
+            **self.strategy_params,
+        }
 
         try:
             return registration.strategy_cls(**params)
@@ -54,7 +84,8 @@ class RunOptions:
 
 
 def parse_run_options(payload: Mapping[str, Any] | None) -> RunOptions:
-    payload = payload or {}
+    if payload is None:
+        payload = {}
 
     if not isinstance(payload, Mapping):
         raise TypeError("request body must be a JSON object")
@@ -62,16 +93,25 @@ def parse_run_options(payload: Mapping[str, Any] | None) -> RunOptions:
     strategy_key, strategy_params = _parse_strategy_selection(payload)
     sizing = _parse_sizing_spec(payload.get("sizing_spec"))
     backtester_args = _parse_backtester_args(payload.get("backtester_args"))
+    symbol, leverage, interval, market_type = _parse_market_options(payload)
+    backtest_interval = _parse_backtest_interval(payload.get("backtest_interval"))
 
     return RunOptions(
         strategy_key=strategy_key,
         strategy_params=strategy_params,
         sizing=sizing,
         backtester_args=backtester_args,
+        symbol=symbol,
+        leverage=leverage,
+        interval=interval,
+        market_type=market_type,
+        backtest_interval=backtest_interval,
     )
 
 
-def _parse_strategy_selection(payload: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
+def _parse_strategy_selection(
+    payload: Mapping[str, Any],
+) -> tuple[str, dict[str, Any]]:
     strategy_keys = [key for key in payload if key not in _RESERVED_TOP_LEVEL_KEYS]
 
     if not strategy_keys:
@@ -82,12 +122,12 @@ def _parse_strategy_selection(payload: Mapping[str, Any]) -> tuple[str, dict[str
 
     strategy_key = strategy_keys[0]
     if strategy_key not in STRATEGY_REGISTRY:
-        available = ", ".join(sorted(STRATEGY_REGISTRY.keys()))
+        available = ", ".join(sorted(STRATEGY_REGISTRY))
         raise ValueError(
             f"unknown strategy {strategy_key}; available strategies: {available}"
         )
 
-    raw_params = payload.get(strategy_key) or {}
+    raw_params = payload[strategy_key]
     if not isinstance(raw_params, Mapping):
         raise TypeError(f"{strategy_key} must be a JSON object")
 
@@ -96,65 +136,134 @@ def _parse_strategy_selection(payload: Mapping[str, Any]) -> tuple[str, dict[str
 
 def _parse_sizing_spec(raw: Any) -> SizingSpec:
     if raw is None:
-        return _DEFAULT_SIZING
+        return SizingSpec(
+            mode=_DEFAULT_SIZE_MODE,
+            value=_DEFAULT_SIZE_VALUE,
+        )
 
     if not isinstance(raw, Mapping):
         raise TypeError("sizing_spec must be a JSON object")
 
-    unknown = set(raw.keys()) - {"mode", "value"}
+    unknown = set(raw) - {"mode", "value"}
     if unknown:
         raise ValueError(f"unsupported sizing_spec keys: {', '.join(sorted(unknown))}")
 
-    mode_raw = raw.get("mode", _DEFAULT_SIZING.mode.value)
-    value_raw = raw.get("value", _DEFAULT_SIZING.value)
+    mode_raw = raw.get("mode", _DEFAULT_SIZE_MODE.value)
+    value_raw = raw.get("value", _DEFAULT_SIZE_VALUE)
 
     try:
         mode = SizeMode(str(mode_raw).strip().lower())
     except ValueError as exc:
-        valid = ", ".join(m.value for m in SizeMode)
+        valid = ", ".join(mode.value for mode in SizeMode)
         raise ValueError(f"invalid sizing_spec.mode; expected one of: {valid}") from exc
 
-    return SizingSpec(
-        mode=mode,
-        value=float(value_raw),
-    )
+    try:
+        value = float(value_raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("sizing_spec.value must be a number") from exc
+
+    return SizingSpec(mode=mode, value=value)
 
 
 def _parse_backtester_args(raw: Any) -> dict[str, Any]:
     if raw is None:
-        return {
+        args = {
             "start_date": _DEFAULT_BACKTEST_START_DATE,
             "end_date": _DEFAULT_BACKTEST_END_DATE,
         }
+    else:
+        if not isinstance(raw, Mapping):
+            raise ValueError("backtester_args must be a JSON object")
 
-    if not isinstance(raw, Mapping):
-        raise TypeError("backtester_args must be a JSON object")
+        unknown = set(raw) - {"start_date", "end_date"}
+        if unknown:
+            raise ValueError(
+                f"unsupported backtester_args keys: {', '.join(sorted(unknown))}"
+            )
 
-    unknown = set(raw.keys()) - {"start_date", "end_date"}
-    if unknown:
+        has_start = raw.get("start_date") is not None
+        has_end = raw.get("end_date") is not None
+
+        if not has_start and has_end:
+            raise ValueError(
+                "backtester_args.end_date requires backtester_args.start_date"
+            )
+
+        if not has_start:
+            args = {
+                "start_date": _DEFAULT_BACKTEST_START_DATE,
+                "end_date": _DEFAULT_BACKTEST_END_DATE,
+            }
+        else:
+            args = {
+                "start_date": raw["start_date"],
+                "end_date": raw["end_date"] if has_end else datetime.now(UTC),
+            }
+
+    # Validate before creating sessions or contacting the exchange.
+    BacktestDateRange.from_dates(
+        args["start_date"],
+        args["end_date"],
+    )
+    return args
+
+
+def _parse_backtest_interval(raw: Any) -> BacktestInterval | None:
+    if raw is None:
+        return None
+
+    valid = ", ".join(interval.value for interval in BacktestInterval)
+
+    if not isinstance(raw, str):
+        raise TypeError(f"backtest_interval must be null or one of: {valid}")
+
+    try:
+        return BacktestInterval(raw)
+    except ValueError as exc:
+        raise ValueError(f"backtest_interval must be null or one of: {valid}") from exc
+
+
+def _parse_market_options(
+    payload: Mapping[str, Any],
+) -> tuple[str, int, str, MarketType]:
+    symbol_raw = payload.get("symbol", _DEFAULT_SYMBOL)
+    if not isinstance(symbol_raw, str) or not symbol_raw.strip():
+        raise ValueError("symbol must be a non-empty string")
+    symbol = symbol_raw.strip().upper()
+
+    leverage = payload.get("leverage", _DEFAULT_LEVERAGE)
+    if isinstance(leverage, bool) or not isinstance(leverage, int) or leverage < 1:
+        raise ValueError("leverage must be an integer greater than or equal to 1")
+
+    interval_raw = payload.get("interval", _DEFAULT_INTERVAL)
+    if not isinstance(interval_raw, str) or not interval_raw.strip():
+        raise ValueError("interval must be a non-empty string")
+
+    interval = normalize_interval(interval_raw)
+    try:
+        interval_ms = interval_to_ms(interval)
+    except (ValueError, IndexError) as exc:
         raise ValueError(
-            f"unsupported backtester_args keys: {', '.join(sorted(unknown))}"
-        )
+            "interval must be a positive duration supported by this "
+            "application, such as 15m, 1h, or 1d"
+        ) from exc
 
-    has_start = "start_date" in raw and raw.get("start_date") is not None
-    has_end = "end_date" in raw and raw.get("end_date") is not None
+    if interval_ms <= 0:
+        raise ValueError("interval must be a positive duration")
 
-    if not has_start and not has_end:
-        return {
-            "start_date": _DEFAULT_BACKTEST_START_DATE,
-            "end_date": _DEFAULT_BACKTEST_END_DATE,
-        }
+    market_raw = payload.get("market_type", _DEFAULT_MARKET_TYPE.value)
+    if not isinstance(market_raw, str):
+        raise TypeError("market_type must be a string")
 
-    if not has_start and has_end:
-        raise ValueError("backtester_args.end_date requires backtester_args.start_date")
+    try:
+        market_type = MarketType(market_raw.strip().lower())
+    except ValueError as exc:
+        raise ValueError("market_type must be one of: spot, usdm_futures") from exc
 
-    if has_start and not has_end:
-        return {
-            "start_date": raw["start_date"],
-            "end_date": datetime.now(UTC),
-        }
+    if market_type not in _SUPPORTED_MARKET_TYPES:
+        raise ValueError("market_type must be one of: spot, usdm_futures")
 
-    return {
-        "start_date": raw["start_date"],
-        "end_date": raw["end_date"],
-    }
+    if market_type == MarketType.SPOT and leverage != 1:
+        raise ValueError("spot requires leverage=1")
+
+    return symbol, leverage, interval, market_type

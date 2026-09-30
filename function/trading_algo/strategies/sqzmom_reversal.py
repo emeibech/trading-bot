@@ -26,7 +26,7 @@ class SqzMomReversalStrategy(Strategy):
     use_true_range: bool = True
     stop_loss_pct: float = 0.02
     take_profit_pct: float = 0.0
-    retrace_frac: float = 0.17
+    retrace_frac: float = 0.13
 
     @property
     def name(self) -> str:
