@@ -96,7 +96,28 @@ class TradeOrchestrator:
                     }
                 )
 
-            self._sync_live_position_from_exchange()
+            self._sync_live_state_from_exchange(reason="session_start")
+
+    def _prepare_live_reduce_only_exit_locked(self, reason: str) -> None:
+        if self.mode != Mode.LIVE:
+            return
+
+        cancelled_orders = self.adapter.cancel_open_orders(self.symbol)
+        if cancelled_orders:
+            self.session.append_event(
+                {
+                    "ts": utc_now_iso(),
+                    "type": "open_orders_cancelled_before_reduce_only_exit",
+                    "symbol": self.symbol,
+                    "reason": reason,
+                    "cancelled_orders": cancelled_orders,
+                }
+            )
+
+        self._sync_live_state_from_exchange(
+            reason=reason,
+            event_type="live_state_resynchronized_before_reduce_only_exit",
+        )
 
     def request_stop(self) -> None:
         self._stop_requested.set()
@@ -135,6 +156,13 @@ class TradeOrchestrator:
             prepared = self.strategy.prepare(candles)
             idx = len(prepared) - 1
             row = prepared.iloc[idx]
+
+            if self.mode == Mode.LIVE:
+                self._sync_live_state_from_exchange(
+                    reason="pre_decision",
+                    emit_event=False,
+                )
+
             decision = self.strategy.decide(prepared, idx, self.position)
 
             last_open_time = int(row["open_time"])
@@ -253,7 +281,13 @@ class TradeOrchestrator:
             sell_level=tick["sell_level"],
         )
 
-    def _sync_live_position_from_exchange(self) -> None:
+    def _sync_live_state_from_exchange(
+        self,
+        *,
+        reason: str,
+        event_type: str = "live_state_synchronized",
+        emit_event: bool = True,
+    ) -> None:
         if self.mode != Mode.LIVE:
             return
 
@@ -266,17 +300,22 @@ class TradeOrchestrator:
             balance_quote=balance,
             position=self.position.to_dict() if self.position else None,
         )
-        self.session.append_event(
-            {
-                "ts": utc_now_iso(),
-                "type": "live_position_synchronized",
-                "symbol": self.symbol,
-                "market_type": self.market_type.value,
-                "previous_session_position": previous_position,
-                "exchange_position": self.position.to_dict() if self.position else None,
-                "balance_quote": balance,
-            }
-        )
+
+        if emit_event:
+            self.session.append_event(
+                {
+                    "ts": utc_now_iso(),
+                    "type": event_type,
+                    "symbol": self.symbol,
+                    "market_type": self.market_type.value,
+                    "reason": reason,
+                    "previous_position": previous_position,
+                    "exchange_position": self.position.to_dict()
+                    if self.position
+                    else None,
+                    "balance_quote": balance,
+                }
+            )
 
     def _tick_result(
         self,
@@ -413,27 +452,17 @@ class TradeOrchestrator:
                     )
                     return
 
-                fill_price = execution["avg_price"] or price
-                self.position = Position(
-                    side=PositionSide.LONG,
-                    qty=executed_qty,
-                    entry_price=fill_price,
-                    entry_time=int(row["close_time"]),
-                    symbol=self.symbol,
-                    market_type=self.market_type,
-                )
+                self._sync_live_state_from_exchange(reason="post_enter_long")
                 self.session.append_event(
                     {
                         **event_base,
                         "type": "entry",
                         "side": "long",
                         "qty": executed_qty,
-                        "entry_price": fill_price,
+                        "entry_price": execution["avg_price"] or price,
                         "execution": execution,
-                        "position": self.position.to_dict(),
-                        "balance_quote": self.adapter.get_quote_balance(
-                            self.rules.quote_asset
-                        ),
+                        "position": self.position.to_dict() if self.position else None,
+                        "balance_quote": self.session.get_state().get("balance_quote"),
                     }
                 )
                 return
@@ -499,27 +528,17 @@ class TradeOrchestrator:
                     )
                     return
 
-                fill_price = execution["avg_price"] or price
-                self.position = Position(
-                    side=PositionSide.SHORT,
-                    qty=executed_qty,
-                    entry_price=fill_price,
-                    entry_time=int(row["close_time"]),
-                    symbol=self.symbol,
-                    market_type=self.market_type,
-                )
+                self._sync_live_state_from_exchange(reason="post_enter_short")
                 self.session.append_event(
                     {
                         **event_base,
                         "type": "entry",
                         "side": "short",
                         "qty": executed_qty,
-                        "entry_price": fill_price,
+                        "entry_price": execution["avg_price"] or price,
                         "execution": execution,
-                        "position": self.position.to_dict(),
-                        "balance_quote": self.adapter.get_quote_balance(
-                            self.rules.quote_asset
-                        ),
+                        "position": self.position.to_dict() if self.position else None,
+                        "balance_quote": self.session.get_state().get("balance_quote"),
                     }
                 )
                 return
@@ -559,6 +578,23 @@ class TradeOrchestrator:
                 return
 
             if self.mode == Mode.LIVE:
+                self._prepare_live_reduce_only_exit_locked(
+                    reason=f"{action.reason}_exit_long"
+                )
+
+                if self.position is None or self.position.side != PositionSide.LONG:
+                    self.session.append_event(
+                        {
+                            **event_base,
+                            "type": "ignored",
+                            "message": "no_long_position_to_exit_after_resync",
+                        }
+                    )
+                    return
+
+                current_position = self.position
+                qty = current_position.qty
+
                 execution = self._execute_live_order(
                     side="SELL",
                     quantity=qty,
@@ -582,19 +618,8 @@ class TradeOrchestrator:
                 realized_pnl = (
                     fill_price - current_position.entry_price
                 ) * executed_qty
-                remaining_qty = max(qty - executed_qty, 0.0)
 
-                if remaining_qty <= _EPSILON:
-                    self.position = None
-                else:
-                    self.position = Position(
-                        side=current_position.side,
-                        qty=remaining_qty,
-                        entry_price=current_position.entry_price,
-                        entry_time=current_position.entry_time,
-                        symbol=current_position.symbol,
-                        market_type=current_position.market_type,
-                    )
+                self._sync_live_state_from_exchange(reason="post_exit_long")
 
                 self.session.append_event(
                     {
@@ -608,9 +633,7 @@ class TradeOrchestrator:
                         "remaining_position": self.position.to_dict()
                         if self.position
                         else None,
-                        "balance_quote": self.adapter.get_quote_balance(
-                            self.rules.quote_asset
-                        ),
+                        "balance_quote": self.session.get_state().get("balance_quote"),
                     }
                 )
                 return
@@ -650,6 +673,23 @@ class TradeOrchestrator:
                 return
 
             if self.mode == Mode.LIVE:
+                self._prepare_live_reduce_only_exit_locked(
+                    reason=f"{action.reason}_exit_short"
+                )
+
+                if self.position is None or self.position.side != PositionSide.SHORT:
+                    self.session.append_event(
+                        {
+                            **event_base,
+                            "type": "ignored",
+                            "message": "no_short_position_to_exit_after_resync",
+                        }
+                    )
+                    return
+
+                current_position = self.position
+                qty = current_position.qty
+
                 execution = self._execute_live_order(
                     side="BUY",
                     quantity=qty,
@@ -673,19 +713,8 @@ class TradeOrchestrator:
                 realized_pnl = (
                     current_position.entry_price - fill_price
                 ) * executed_qty
-                remaining_qty = max(qty - executed_qty, 0.0)
 
-                if remaining_qty <= _EPSILON:
-                    self.position = None
-                else:
-                    self.position = Position(
-                        side=current_position.side,
-                        qty=remaining_qty,
-                        entry_price=current_position.entry_price,
-                        entry_time=current_position.entry_time,
-                        symbol=current_position.symbol,
-                        market_type=current_position.market_type,
-                    )
+                self._sync_live_state_from_exchange(reason="post_exit_short")
 
                 self.session.append_event(
                     {
@@ -699,9 +728,7 @@ class TradeOrchestrator:
                         "remaining_position": self.position.to_dict()
                         if self.position
                         else None,
-                        "balance_quote": self.adapter.get_quote_balance(
-                            self.rules.quote_asset
-                        ),
+                        "balance_quote": self.session.get_state().get("balance_quote"),
                     }
                 )
                 return
@@ -993,10 +1020,14 @@ class TradeOrchestrator:
             }
 
         if self.mode == Mode.LIVE:
+            self._prepare_live_reduce_only_exit_locked(reason=reason)
+
             if self.position is None:
+                balance = self.adapter.get_quote_balance(self.rules.quote_asset)
+                self.session.update_state(balance_quote=balance, position=None)
                 return {
                     "exit_price": exit_price,
-                    "balance_quote": balance_before,
+                    "balance_quote": balance,
                     "execution": None,
                 }
 
@@ -1022,28 +1053,11 @@ class TradeOrchestrator:
             else:
                 realized_pnl = (position.entry_price - fill_price) * executed_qty
 
-            remaining_qty = max(position.qty - executed_qty, 0.0)
-            if remaining_qty <= _EPSILON:
-                self.position = None
-            else:
-                self.position = Position(
-                    side=position.side,
-                    qty=remaining_qty,
-                    entry_price=position.entry_price,
-                    entry_time=position.entry_time,
-                    symbol=position.symbol,
-                    market_type=position.market_type,
-                )
-
-            balance = self.adapter.get_quote_balance(self.rules.quote_asset)
-            self.session.update_state(
-                balance_quote=balance,
-                position=self.position.to_dict() if self.position else None,
-            )
+            self._sync_live_state_from_exchange(reason="post_immediate_close")
 
             return {
                 "exit_price": fill_price,
-                "balance_quote": balance,
+                "balance_quote": self.session.get_state().get("balance_quote"),
                 "realized_pnl": realized_pnl,
                 "execution": execution,
                 "remaining_position": self.position.to_dict()

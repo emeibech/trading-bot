@@ -404,6 +404,22 @@ class BinanceSpotAdapter(BinanceRestAdapter):
     def set_leverage(self, symbol: str, leverage: int) -> dict:
         raise NotImplementedError("Leverage is not supported for spot")
 
+    def get_open_orders(self, symbol: str) -> list[dict]:
+        payload = self._request(
+            "GET",
+            "/api/v3/openOrders",
+            params={"symbol": symbol},
+            signed=True,
+        )
+        return payload if isinstance(payload, list) else []
+
+    def cancel_open_orders(self, symbol: str) -> list[dict]:
+        orders = self.get_open_orders(symbol)
+        cancelled: list[dict] = []
+        for order in orders:
+            cancelled.append(self.cancel_order(symbol, int(order["orderId"])))
+        return cancelled
+
 
 class BinanceUsdmFuturesAdapter(BinanceRestAdapter):
     @property
@@ -555,6 +571,26 @@ class BinanceUsdmFuturesAdapter(BinanceRestAdapter):
             },
             signed=True,
         )
+
+    def get_open_orders(self, symbol: str) -> list[dict]:
+        payload = self._request(
+            "GET",
+            "/fapi/v1/openOrders",
+            params={"symbol": symbol},
+            signed=True,
+        )
+        return payload if isinstance(payload, list) else []
+
+    def cancel_open_orders(self, symbol: str) -> list[dict]:
+        payload = self._request(
+            "DELETE",
+            "/fapi/v1/allOpenOrders",
+            params={"symbol": symbol},
+            signed=True,
+        )
+        if isinstance(payload, list):
+            return payload
+        return [payload]
 
 
 def build_binance_adapter(

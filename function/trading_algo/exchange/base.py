@@ -96,3 +96,11 @@ class ExchangeAdapter(ABC):
         pause_seconds: float = 0.05,
     ) -> pd.DataFrame:
         raise NotImplementedError
+
+    @abstractmethod
+    def get_open_orders(self, symbol: str) -> list[dict]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def cancel_open_orders(self, symbol: str) -> list[dict]:
+        raise NotImplementedError
