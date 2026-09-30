@@ -7,12 +7,12 @@ from typing import Any
 
 from .models import SizeMode, SizingSpec
 from .strategies.base import Strategy
-from .strategies.sqzmom_lb_reversal import SqzMomLbReversalStrategy
+from .strategies.sqzmom_reversal import SqzMomReversalStrategy
 
 _DEFAULT_BACKTEST_START_DATE = "2026-08-01"
 _DEFAULT_BACKTEST_END_DATE = "2026-09-28"
 _DEFAULT_SIZING = SizingSpec(mode=SizeMode.BASE_QTY, value=0.3)
-_DEFAULT_STRATEGY_KEY = "SqzMomLbReversalStrategy"
+_DEFAULT_STRATEGY_KEY = "SqzMomReversalStrategy"
 _RESERVED_TOP_LEVEL_KEYS = {"backtester_args", "sizing_spec"}
 
 
@@ -23,8 +23,8 @@ class StrategyRegistration:
 
 
 STRATEGY_REGISTRY: dict[str, StrategyRegistration] = {
-    "SqzMomLbReversalStrategy": StrategyRegistration(
-        strategy_cls=SqzMomLbReversalStrategy,
+    "SqzMomReversalStrategy": StrategyRegistration(
+        strategy_cls=SqzMomReversalStrategy,
         default_params={
             "stop_loss_pct": 0.045,
             "take_profit_pct": 0.0,

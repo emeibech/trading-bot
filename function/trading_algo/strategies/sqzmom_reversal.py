@@ -13,12 +13,12 @@ from ..models import (
     StrategyAction,
     StrategyDecision,
 )
-from ..strategies.base import Strategy
 from ..utils import rolling_linreg_last, safe_float, true_range
+from .base import Strategy
 
 
 @dataclass
-class SqzMomLbReversalStrategy(Strategy):
+class SqzMomReversalStrategy(Strategy):
     length: int = 20
     mult: float = 2.0
     length_kc: int = 20
@@ -30,7 +30,7 @@ class SqzMomLbReversalStrategy(Strategy):
 
     @property
     def name(self) -> str:
-        return "sqzmom_lb_reversal_quarter"
+        return "sqzmom_reversal"
 
     def warmup_bars(self) -> int:
         return max(self.length, self.length_kc) * 3

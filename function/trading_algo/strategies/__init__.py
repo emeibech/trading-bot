@@ -1,7 +1,7 @@
 from .base import Strategy
-from .sqzmom_lb_reversal import SqzMomLbReversalStrategy
+from .sqzmom_reversal import SqzMomReversalStrategy
 
 __all__ = [
-    "SqzMomLbReversalStrategy",
+    "SqzMomReversalStrategy",
     "Strategy",
 ]
