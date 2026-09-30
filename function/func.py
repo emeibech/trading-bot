@@ -10,9 +10,9 @@ from .trading_algo.config import AppConfig
 from .trading_algo.exchange.binance import build_binance_adapter
 from .trading_algo.execution.orchestrator import TradeOrchestrator
 from .trading_algo.execution.session_manager import ActiveTradingSessionManager
-from .trading_algo.models import MarketType, Mode, SizeMode, SizingSpec
+from .trading_algo.models import MarketType, Mode
+from .trading_algo.runtime_options import RunOptions, parse_run_options
 from .trading_algo.storage.session_store import SessionStore
-from .trading_algo.strategies.sqzmom_lb_reversal import SqzMomLbReversalStrategy
 
 logger = logging.getLogger(__name__)
 
@@ -20,7 +20,6 @@ MARKET_TYPE = MarketType.USDM_FUTURES
 SYMBOL = "ETHUSDT"
 INTERVAL = "15m"
 LEVERAGE = 10
-SIZING = SizingSpec(mode=SizeMode.BASE_QTY, value=0.3)
 
 SESSION_MANAGER = ActiveTradingSessionManager()
 
@@ -37,7 +36,9 @@ class Function:
         mode = self._request_mode(scope)
 
         try:
-            status, payload = await self._dispatch(mode)
+            body = await self._read_json_body(receive)
+            options = parse_run_options(body)
+            status, payload = await self._dispatch(mode, options)
             await self._send_json(send, status, payload)
         except ValueError as exc:
             await self._send_json(send, 400, {"error": str(exc)})
@@ -45,15 +46,25 @@ class Function:
             logger.exception("Request failed for mode=%s", mode)
             await self._send_json(send, 500, {"error": "internal server error"})
 
-    async def _dispatch(self, mode: str) -> tuple[int, dict]:
+    async def _dispatch(self, mode: str, options: RunOptions) -> tuple[int, dict]:
         if mode == "mock":
-            return await asyncio.to_thread(start_trade_session, self.config, Mode.MOCK)
+            return await asyncio.to_thread(
+                start_trade_session,
+                self.config,
+                Mode.MOCK,
+                options,
+            )
         if mode == "live":
-            return await asyncio.to_thread(start_trade_session, self.config, Mode.LIVE)
+            return await asyncio.to_thread(
+                start_trade_session,
+                self.config,
+                Mode.LIVE,
+                options,
+            )
         if mode == "cancel":
             return await asyncio.to_thread(cancel_trade_session)
         if mode == "backtest":
-            result = await asyncio.to_thread(run_backtest, self.config)
+            result = await asyncio.to_thread(run_backtest, self.config, options)
             return 200, {"mode": mode, "result": result}
         raise ValueError("invalid mode; expected one of: mock, live, backtest, cancel")
 
@@ -77,6 +88,32 @@ class Function:
         return (query.get("mode", ["mock"])[0] or "mock").strip().lower()
 
     @staticmethod
+    async def _read_json_body(receive) -> dict:
+        body = bytearray()
+
+        while True:
+            message = await receive()
+            if message["type"] != "http.request":
+                continue
+
+            body.extend(message.get("body", b""))
+            if not message.get("more_body", False):
+                break
+
+        if not body:
+            return {}
+
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ValueError("request body must be valid JSON") from exc
+
+        if not isinstance(payload, dict):
+            raise TypeError("request body must be a JSON object")
+
+        return payload
+
+    @staticmethod
     async def _send_json(send, status: int, payload: dict) -> None:
         body = json.dumps(payload, default=str).encode("utf-8")
         await send(
@@ -96,16 +133,12 @@ class Function:
         )
 
 
-def build_strategy() -> SqzMomLbReversalStrategy:
-    return SqzMomLbReversalStrategy(
-        stop_loss_pct=0.045,
-        take_profit_pct=0.0,
-        retrace_frac=0.17,
-    )
-
-
-def build_trade_orchestrator(config: AppConfig, mode: Mode) -> TradeOrchestrator:
-    strategy = build_strategy()
+def build_trade_orchestrator(
+    config: AppConfig,
+    mode: Mode,
+    options: RunOptions,
+) -> TradeOrchestrator:
+    strategy = options.build_strategy()
     adapter = build_binance_adapter(MARKET_TYPE, config)
 
     return TradeOrchestrator(
@@ -115,16 +148,20 @@ def build_trade_orchestrator(config: AppConfig, mode: Mode) -> TradeOrchestrator
         symbol=SYMBOL,
         interval=INTERVAL,
         strategy=strategy,
-        sizing=SIZING,
+        sizing=options.sizing,
         adapter=adapter,
         leverage=LEVERAGE,
     )
 
 
-def start_trade_session(config: AppConfig, mode: Mode) -> tuple[int, dict]:
+def start_trade_session(
+    config: AppConfig,
+    mode: Mode,
+    options: RunOptions,
+) -> tuple[int, dict]:
     return SESSION_MANAGER.start(
         mode=mode,
-        orchestrator_factory=lambda: build_trade_orchestrator(config, mode),
+        orchestrator_factory=lambda: build_trade_orchestrator(config, mode, options),
     )
 
 
@@ -132,8 +169,8 @@ def cancel_trade_session() -> tuple[int, dict]:
     return SESSION_MANAGER.cancel()
 
 
-def run_backtest(config: AppConfig) -> dict:
-    strategy = build_strategy()
+def run_backtest(config: AppConfig, options: RunOptions) -> dict:
+    strategy = options.build_strategy()
     session = SessionStore(
         project_dir=config.project_dir,
         mode=Mode.BACKTEST,
@@ -154,9 +191,9 @@ def run_backtest(config: AppConfig) -> dict:
     summary = backtester.run(
         symbol=SYMBOL,
         interval=INTERVAL,
-        sizing=SIZING,
-        start_date="2026-08-01",
-        end_date="2026-09-28",
+        sizing=options.sizing,
+        start_date=options.backtester_args["start_date"],
+        end_date=options.backtester_args["end_date"],
         leverage=LEVERAGE,
     )
     return {
@@ -164,4 +201,13 @@ def run_backtest(config: AppConfig) -> dict:
             k: v for k, v in summary.items() if k not in {"trades", "equity_curve"}
         },
         "session": str(session.session_file()),
+        "strategy": {
+            "class": options.strategy_key,
+            "name": strategy.name,
+        },
+        "sizing_spec": {
+            "mode": options.sizing.mode.value,
+            "value": options.sizing.value,
+        },
+        "backtester_args": options.backtester_args,
     }
