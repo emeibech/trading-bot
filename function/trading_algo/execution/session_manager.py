@@ -227,7 +227,7 @@ class ActiveTradingSessionManager:
 
     def _run_session(self, handle: ActiveSessionHandle) -> None:
         logger.info(
-            "trading_session_started %s",
+            "\ntrading_session_started %s\n",
             json.dumps(handle.summary(), default=str, sort_keys=True),
         )
 
@@ -333,6 +333,6 @@ class ActiveTradingSessionManager:
             **tick,
         }
         logger.info(
-            "trading_session_tick %s",
+            "trading_session_tick %s\n",
             json.dumps(payload, default=str, sort_keys=True),
         )
