@@ -62,6 +62,10 @@ class Position:
     entry_time: int
     symbol: str
     market_type: MarketType
+    mark_price: float | None = None
+    unrealized_pnl: float | None = None
+    liquidation_price: float | None = None
+    observed_at_ms: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -71,12 +75,17 @@ class Position:
             "entry_time": self.entry_time,
             "symbol": self.symbol,
             "market_type": self.market_type.value,
+            "mark_price": self.mark_price,
+            "unrealized_pnl": self.unrealized_pnl,
+            "liquidation_price": self.liquidation_price,
+            "observed_at_ms": self.observed_at_ms,
         }
 
     @staticmethod
     def from_dict(data: dict[str, Any] | None) -> Position | None:
         if not data:
             return None
+
         return Position(
             side=PositionSide(data["side"]),
             qty=float(data["qty"]),
@@ -84,6 +93,26 @@ class Position:
             entry_time=int(data["entry_time"]),
             symbol=data["symbol"],
             market_type=MarketType(data["market_type"]),
+            mark_price=(
+                float(data["mark_price"])
+                if data.get("mark_price") is not None
+                else None
+            ),
+            unrealized_pnl=(
+                float(data["unrealized_pnl"])
+                if data.get("unrealized_pnl") is not None
+                else None
+            ),
+            liquidation_price=(
+                float(data["liquidation_price"])
+                if data.get("liquidation_price") is not None
+                else None
+            ),
+            observed_at_ms=(
+                int(data["observed_at_ms"])
+                if data.get("observed_at_ms") is not None
+                else None
+            ),
         )
 
 

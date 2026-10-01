@@ -349,14 +349,20 @@ class TradeOrchestrator:
         balance: float | None,
     ) -> dict[str, Any]:
         candle = None
+
         if row is not None:
             candle = {
                 "open_time": int(row["open_time"]),
                 "close_time": int(row["close_time"]),
                 "close_price": float(row["close"]),
+                "open": float(row["open"]) if "open" in row else None,
+                "high": float(row["high"]) if "high" in row else None,
+                "low": float(row["low"]) if "low" in row else None,
+                "volume": float(row["volume"]) if "volume" in row else None,
             }
 
         return {
+            "observed_at": utc_now_iso(),
             "status": status,
             "mode": self.mode.value,
             "market_type": self.market_type.value,
@@ -366,9 +372,9 @@ class TradeOrchestrator:
             "leverage": self.leverage,
             "candle": candle,
             "signal": decision.signal.value if decision else None,
-            "actions": [action.to_dict() for action in decision.actions]
-            if decision
-            else [],
+            "actions": (
+                [action.to_dict() for action in decision.actions] if decision else []
+            ),
             "momentum": decision.momentum if decision else None,
             "buy_level": decision.buy_level if decision else None,
             "sell_level": decision.sell_level if decision else None,

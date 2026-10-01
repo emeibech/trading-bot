@@ -583,49 +583,55 @@ class BinanceUsdmFuturesAdapter(BinanceRestAdapter):
             params={"symbol": symbol},
             signed=True,
         )
+        observed_at_ms = now_ms()
+
         rows = payload if isinstance(payload, list) else [payload]
         rows = [row for row in rows if row.get("symbol") == symbol]
 
-        if not rows:
-            return None
+        if any(str(row.get("positionSide", "BOTH")).upper() != "BOTH" for row in rows):
+            raise RuntimeError(
+                f"Hedge mode is not supported for live trading on {symbol}. "
+                "Expected one-way mode with a single BOTH position."
+            )
 
         non_zero_rows = [
             row
             for row in rows
             if abs(float(row.get("positionAmt", 0.0) or 0.0)) > _EPSILON
         ]
+
         if not non_zero_rows:
             return None
 
-        hedge_rows = [
-            row
-            for row in rows
-            if str(row.get("positionSide", "BOTH")).upper() != "BOTH"
-        ]
-        if hedge_rows:
+        if len(non_zero_rows) != 1:
             raise RuntimeError(
-                f"Hedge mode is not supported for live trading on {symbol}. "
-                "Expected one-way mode with a single BOTH position."
-            )
-
-        if len(non_zero_rows) > 1:
-            raise RuntimeError(
-                f"Expected at most one live position row for {symbol}, "
-                f"got {len(non_zero_rows)}."
+                f"Expected one live position for {symbol}, got {len(non_zero_rows)}."
             )
 
         row = non_zero_rows[0]
-        position_amt = float(row.get("positionAmt", 0.0) or 0.0)
-        entry_price = float(row.get("entryPrice", 0.0) or 0.0)
-        update_time = int(row.get("updateTime", 0) or 0)
+        position_amt = float(row["positionAmt"])
 
         return Position(
-            side=PositionSide.LONG if position_amt > 0 else PositionSide.SHORT,
+            side=(PositionSide.LONG if position_amt > 0 else PositionSide.SHORT),
             qty=abs(position_amt),
-            entry_price=entry_price,
-            entry_time=update_time or now_ms(),
+            entry_price=float(row["entryPrice"]),
+            entry_time=int(row.get("updateTime", 0) or observed_at_ms),
             symbol=symbol,
             market_type=MarketType.USDM_FUTURES,
+            mark_price=(
+                float(row["markPrice"]) if row.get("markPrice") is not None else None
+            ),
+            unrealized_pnl=(
+                float(row["unRealizedProfit"])
+                if row.get("unRealizedProfit") is not None
+                else None
+            ),
+            liquidation_price=(
+                float(row["liquidationPrice"])
+                if row.get("liquidationPrice") is not None
+                else None
+            ),
+            observed_at_ms=observed_at_ms,
         )
 
     def place_market_order(

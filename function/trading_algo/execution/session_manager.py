@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import logging
 import threading
 from collections.abc import Callable
@@ -11,13 +10,12 @@ from ..exchange.errors import RecoverableExchangeError
 from ..models import Mode
 from ..utils import seconds_until_next_interval_boundary, utc_now_iso
 from .orchestrator import TradeOrchestrator
+from .terminal_dashboard import TradingDashboard
 
 logger = logging.getLogger(__name__)
 
 _SESSION_TICK_GRACE_SECONDS = 2.0
 _THREAD_JOIN_TIMEOUT_SECONDS = 20.0
-
-# Initial failed candle, first subsequent candle, second subsequent candle.
 _MAX_CONSECUTIVE_FAILED_TICKS = 3
 
 
@@ -38,9 +36,17 @@ class ActiveSessionHandle:
     def summary(self) -> dict[str, Any]:
         position = self.orchestrator.position
 
+        state = dict(self.metadata.get("state", {}))
+        state["position"] = position.to_dict() if position else None
+
+        if self.last_tick is not None:
+            balance = self.last_tick.get("balance_quote")
+            if balance is not None:
+                state["balance_quote"] = balance
+
         return {
             **self.metadata,
-            # A failed session still reserves the trading slot until cleanup.
+            "state": state,
             "active": self.status != "cancelled",
             "running": bool(self.thread and self.thread.is_alive()),
             "status": self.status,
@@ -58,6 +64,7 @@ class ActiveTradingSessionManager:
         self._lock = threading.RLock()
         self._cancel_lock = threading.Lock()
         self._active: ActiveSessionHandle | None = None
+        self._dashboard = TradingDashboard()
 
     def start(
         self,
@@ -111,10 +118,14 @@ class ActiveTradingSessionManager:
             )
 
             self._active = handle
+            self._show_dashboard(handle, start=True)
 
             try:
                 handle.thread.start()
             except Exception:
+                handle.status = "failed"
+                handle.end_reason = "thread_start_failed"
+                self._show_dashboard(handle, finish=True)
                 self._active = None
                 raise
 
@@ -127,8 +138,6 @@ class ActiveTradingSessionManager:
             }
 
     def cancel(self) -> tuple[int, dict]:
-        # Serialize cleanup requests without holding the manager lock while
-        # waiting for the worker or making exchange calls.
         with self._cancel_lock:
             with self._lock:
                 handle = self._active
@@ -145,6 +154,8 @@ class ActiveTradingSessionManager:
                 handle.status = "stopping"
                 handle.stop_event.set()
                 handle.orchestrator.request_stop()
+
+            self._show_dashboard(handle)
 
             if handle.thread is not None:
                 handle.thread.join(timeout=_THREAD_JOIN_TIMEOUT_SECONDS)
@@ -167,6 +178,7 @@ class ActiveTradingSessionManager:
                 )
             except RecoverableExchangeError as exc:
                 handle.last_error = str(exc)
+                self._show_dashboard(handle)
 
                 logger.warning(
                     "Session cancellation incomplete session_id=%s error=%s",
@@ -185,6 +197,7 @@ class ActiveTradingSessionManager:
                 }
             except Exception as exc:
                 handle.last_error = str(exc)
+                self._show_dashboard(handle)
                 raise
 
             handle.status = "cancelled"
@@ -203,6 +216,8 @@ class ActiveTradingSessionManager:
                 if self._active is handle:
                     self._active = None
 
+            self._show_dashboard(handle, finish=True)
+
             return 200, {
                 "mode": "cancel",
                 "result": {
@@ -215,20 +230,18 @@ class ActiveTradingSessionManager:
 
     def shutdown(self) -> None:
         try:
-            status, payload = self.cancel()
-
+            status, _ = self.cancel()
             if status != 200:
-                logger.error(
-                    "Shutdown cleanup incomplete: %s",
-                    json.dumps(payload, default=str),
-                )
+                logger.error("Shutdown cleanup incomplete; session remains reserved")
         except Exception:
             logger.exception("Failed to cancel active session during shutdown")
 
     def _run_session(self, handle: ActiveSessionHandle) -> None:
         logger.info(
-            "\ntrading_session_started %s\n",
-            json.dumps(handle.summary(), default=str, sort_keys=True),
+            "Trading session started: %s %s %s",
+            handle.mode.value,
+            handle.orchestrator.symbol,
+            handle.orchestrator.interval,
         )
 
         try:
@@ -273,13 +286,13 @@ class ActiveTradingSessionManager:
             except Exception:
                 logger.exception("Failed to persist session stop event")
 
-            logger.info(
-                "trading_session_stopped %s",
-                json.dumps(handle.summary(), default=str, sort_keys=True),
-            )
+            self._show_dashboard(handle, finish=True)
 
-            # Do not release the slot here. A stopped worker may still have
-            # exchange exposure. Only successful cancel releases the session.
+            logger.info(
+                "Trading loop stopped: reason=%s. "
+                "Session remains reserved until cancellation completes.",
+                handle.end_reason,
+            )
 
     def _poll_once(self, handle: ActiveSessionHandle) -> None:
         try:
@@ -290,15 +303,13 @@ class ActiveTradingSessionManager:
 
             handle.consecutive_failed_ticks += 1
             handle.last_error = str(exc)
+            self._show_dashboard(handle)
 
             logger.warning(
-                "trading_session_tick_failed session_id=%s "
-                "failed_ticks=%s/%s interval=%s error=%s",
-                handle.metadata["session_id"],
+                "Exchange unavailable: failed tick %s/%s; "
+                "next attempt is on the next candle",
                 handle.consecutive_failed_ticks,
                 _MAX_CONSECUTIVE_FAILED_TICKS,
-                handle.orchestrator.interval,
-                exc,
             )
 
             if handle.consecutive_failed_ticks >= _MAX_CONSECUTIVE_FAILED_TICKS:
@@ -311,8 +322,7 @@ class ActiveTradingSessionManager:
 
         if handle.consecutive_failed_ticks:
             logger.info(
-                "trading_session_recovered session_id=%s previous_failed_ticks=%s",
-                handle.metadata["session_id"],
+                "Exchange connection recovered after %s failed ticks",
                 handle.consecutive_failed_ticks,
             )
 
@@ -320,19 +330,45 @@ class ActiveTradingSessionManager:
         handle.last_error = None
         handle.last_tick = tick
 
-        self._log_tick(handle, tick)
+        self._show_dashboard(handle)
 
-    @staticmethod
-    def _log_tick(
+    def _show_dashboard(
+        self,
         handle: ActiveSessionHandle,
-        tick: dict[str, Any],
+        *,
+        start: bool = False,
+        finish: bool = False,
     ) -> None:
-        payload = {
-            "session_id": handle.metadata["session_id"],
-            "mode": handle.mode.value,
-            **tick,
+        orchestrator = handle.orchestrator
+        position = orchestrator.position
+
+        snapshot = {
+            "session": handle.summary(),
+            "tick": handle.last_tick or {},
+            "position": position.to_dict() if position else None,
+            "quote_asset": orchestrator.rules.quote_asset,
+            "stop_loss_pct": getattr(
+                orchestrator.strategy,
+                "stop_loss_pct",
+                None,
+            ),
+            "take_profit_pct": getattr(
+                orchestrator.strategy,
+                "take_profit_pct",
+                None,
+            ),
         }
-        logger.info(
-            "trading_session_tick %s\n",
-            json.dumps(payload, default=str, sort_keys=True),
-        )
+
+        try:
+            if start:
+                self._dashboard.start(snapshot)
+            elif finish:
+                self._dashboard.stop(snapshot)
+            else:
+                self._dashboard.update(snapshot)
+        except Exception:
+            # Trading must not depend on terminal rendering succeeding.
+            logger.warning(
+                "Could not update terminal dashboard",
+                exc_info=True,
+            )
