@@ -67,6 +67,7 @@ class RunOptions:
     interval: str
     market_type: MarketType
     backtest_interval: BacktestInterval | None = None
+    exchange_req_max_retries: int | None = None
 
     def build_strategy(self) -> Strategy:
         registration = STRATEGY_REGISTRY[self.strategy_key]
@@ -96,6 +97,14 @@ def parse_run_options(payload: Mapping[str, Any] | None) -> RunOptions:
     symbol, leverage, interval, market_type = _parse_market_options(payload)
     backtest_interval = _parse_backtest_interval(payload.get("backtest_interval"))
 
+    max_retries = payload.get("exchange_req_max_retries")
+    if max_retries is not None and (
+        isinstance(max_retries, bool)
+        or not isinstance(max_retries, int)
+        or max_retries < 0
+    ):
+        raise ValueError("exchange_req_max_retries must be a non-negative integer")
+
     return RunOptions(
         strategy_key=strategy_key,
         strategy_params=strategy_params,
@@ -106,6 +115,7 @@ def parse_run_options(payload: Mapping[str, Any] | None) -> RunOptions:
         interval=interval,
         market_type=market_type,
         backtest_interval=backtest_interval,
+        exchange_req_max_retries=max_retries,
     )
 
 

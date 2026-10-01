@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from dataclasses import replace
 from typing import Any
 from urllib.parse import parse_qs
 
@@ -53,10 +54,18 @@ class Function:
         mode: str,
         options: RunOptions,
     ) -> tuple[int, dict]:
+        config = self.config
+
+        if options.exchange_req_max_retries is not None:
+            config = replace(
+                config,
+                exchange_req_max_retries=options.exchange_req_max_retries,
+            )
+
         if mode == "mock":
             return await asyncio.to_thread(
                 start_trade_session,
-                self.config,
+                config,
                 Mode.MOCK,
                 options,
             )
@@ -64,7 +73,7 @@ class Function:
         if mode == "live":
             return await asyncio.to_thread(
                 start_trade_session,
-                self.config,
+                config,
                 Mode.LIVE,
                 options,
             )
@@ -72,7 +81,7 @@ class Function:
         if mode == "backtest":
             result = await asyncio.to_thread(
                 run_backtest,
-                self.config,
+                config,
                 options,
             )
             return 200, {"mode": mode, "result": result}

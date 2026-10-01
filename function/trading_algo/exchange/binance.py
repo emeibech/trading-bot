@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import time
 from typing import Any
 from urllib.parse import urlencode
@@ -14,6 +15,14 @@ from ..config import AppConfig
 from ..models import MarketType, Position, PositionSide, SymbolRules
 from ..utils import interval_to_ms, normalize_interval, now_ms
 from .base import ExchangeAdapter
+from .errors import (
+    BinanceAPIError,
+    OrderSubmissionUncertain,
+    RecoverableExchangeError,
+)
+
+logger = logging.getLogger(__name__)
+
 
 _EPSILON = 1e-12
 
@@ -38,58 +47,168 @@ class BinanceRestAdapter(ExchangeAdapter):
         path: str,
         params: dict[str, Any] | None = None,
         signed: bool = False,
-        max_retries: int = 5,
+        max_retries: int | None = None,
     ) -> Any:
-        params = {k: v for k, v in (params or {}).items() if v is not None}
+        method = method.upper()
+        params = {
+            key: value for key, value in (params or {}).items() if value is not None
+        }
+
+        retry_budget = (
+            self.config.exchange_req_max_retries if max_retries is None else max_retries
+        )
+        if (
+            isinstance(retry_budget, bool)
+            or not isinstance(retry_budget, int)
+            or retry_budget < 0
+        ):
+            raise ValueError("max_retries must be a non-negative integer")
+
+        attempts = retry_budget + 1
+        creates_order = method == "POST" and path.endswith("/order")
+
         headers = {}
         if self.config.binance_api_key:
             headers["X-MBX-APIKEY"] = self.config.binance_api_key
 
-        for attempt in range(max_retries):
-            p = dict(params)
+        last_error: Exception | None = None
+
+        for attempt in range(attempts):
+            request_params = dict(params)
 
             if signed:
-                p["timestamp"] = now_ms()
-                query = urlencode(p, doseq=True)
-                signature = hmac.new(
+                request_params["timestamp"] = now_ms()
+                query = urlencode(request_params, doseq=True)
+                request_params["signature"] = hmac.new(
                     self.config.binance_api_secret.encode(),
                     query.encode(),
                     hashlib.sha256,
                 ).hexdigest()
-                p["signature"] = signature
 
-            url = f"{self.base_url}{path}"
-            resp = self.session.request(
-                method=method.upper(),
-                url=url,
-                params=p if method.upper() == "GET" else None,
-                data=p if method.upper() != "GET" else None,
-                headers=headers,
-                timeout=self.config.request_timeout_seconds,
-            )
+            retry_delay = min(2**attempt, 10)
 
-            if resp.status_code in (418, 429):
-                retry_after = int(resp.headers.get("Retry-After", "2"))
-                time.sleep(retry_after + 1)
-                continue
-
-            if 500 <= resp.status_code < 600:
-                time.sleep(min(2**attempt, 10))
-                continue
-
-            if resp.status_code >= 400:
-                try:
-                    payload = resp.json()
-                except Exception:  # noqa: BLE001
-                    payload = {"text": resp.text}
-                raise RuntimeError(
-                    f"Binance request failed: {method} {path} "
-                    f"status={resp.status_code} payload={payload}"
+            try:
+                response = self.session.request(
+                    method=method,
+                    url=f"{self.base_url}{path}",
+                    params=request_params if method == "GET" else None,
+                    data=request_params if method != "GET" else None,
+                    headers=headers,
+                    timeout=self.config.request_timeout_seconds,
                 )
+            except requests.exceptions.SSLError:
+                # Certificate/configuration failures are not transient outages.
+                raise
+            except requests.exceptions.ConnectTimeout as exc:
+                # No connection was established, so submission can be retried.
+                last_error = exc
+            except (
+                requests.exceptions.ConnectionError,
+                requests.exceptions.Timeout,
+            ) as exc:
+                if creates_order:
+                    raise OrderSubmissionUncertain(
+                        f"Connection failed during {method} {path}; "
+                        "order execution status is unknown. "
+                        "Verify Binance orders and positions before resuming."
+                    ) from exc
 
-            return resp.json()
+                last_error = exc
+            else:
+                try:
+                    payload = response.json()
+                except ValueError as exc:
+                    if response.status_code < 400:
+                        if creates_order:
+                            raise OrderSubmissionUncertain(
+                                f"Invalid response from {method} {path}; "
+                                "order execution status is unknown."
+                            ) from exc
 
-        raise RuntimeError(f"Request failed after retries: {method} {path} {params}")
+                        if method != "GET":
+                            raise RuntimeError(
+                                f"Invalid JSON response from {method} {path}"
+                            ) from exc
+
+                        last_error = exc
+                        payload = None
+                    else:
+                        payload = {"text": response.text}
+
+                if response.status_code < 400:
+                    if payload is not None:
+                        return payload
+                else:
+                    api_error = BinanceAPIError(
+                        method=method,
+                        path=path,
+                        status=response.status_code,
+                        payload=payload,
+                    )
+
+                    error_message = (
+                        str(payload.get("msg", "")) if isinstance(payload, dict) else ""
+                    )
+
+                    definitive_temporary_failure = (
+                        api_error.code == -1008
+                        or error_message
+                        in {
+                            "Service Unavailable.",
+                            (
+                                "Internal error; unable to process your request. "
+                                "Please try again."
+                            ),
+                        }
+                    )
+
+                    transient = (
+                        response.status_code in {408, 429}
+                        or 500 <= response.status_code < 600
+                        or api_error.code in {-1001, -1007, -1008}
+                    )
+
+                    if not transient:
+                        raise api_error
+
+                    if (
+                        creates_order
+                        and response.status_code != 429
+                        and not definitive_temporary_failure
+                    ):
+                        raise OrderSubmissionUncertain(
+                            f"{api_error}; order execution status is unknown. "
+                            "Verify Binance orders and positions before resuming."
+                        ) from api_error
+
+                    last_error = api_error
+
+                    if response.status_code == 429:
+                        try:
+                            retry_after = float(
+                                response.headers.get("Retry-After", "2")
+                            )
+                        except ValueError:
+                            retry_after = 2.0
+                        retry_delay = max(retry_delay, retry_after)
+
+            if attempt + 1 < attempts:
+                logger.warning(
+                    "Exchange request failed; retrying method=%s path=%s "
+                    "attempt=%s/%s delay_seconds=%s error=%s",
+                    method,
+                    path,
+                    attempt + 1,
+                    attempts,
+                    retry_delay,
+                    last_error,
+                )
+                time.sleep(retry_delay)
+
+        raise RecoverableExchangeError(
+            f"Exchange request exhausted {attempts} attempts: "
+            f"{method} {path}; last_error={last_error}"
+        ) from last_error
 
     def get_last_price(self, symbol: str) -> float:
         df = self.get_klines(symbol=symbol, interval="1m", limit=1)

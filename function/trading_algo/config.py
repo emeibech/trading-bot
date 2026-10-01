@@ -18,6 +18,7 @@ class AppConfig:
     live_prefer_limit_orders: bool = True
     live_limit_order_timeout_seconds: float = 10.0
     live_order_status_poll_seconds: float = 0.5
+    exchange_req_max_retries: int = 5
 
     @classmethod
     def from_env(cls, project_dir: str | Path | None = None) -> AppConfig:

@@ -8,6 +8,7 @@ import pandas as pd
 
 from ..config import AppConfig
 from ..exchange.base import ExchangeAdapter
+from ..exchange.errors import BinanceAPIError, RecoverableExchangeError
 from ..execution.paper_broker import PaperBroker
 from ..models import (
     ActionKind,
@@ -141,6 +142,17 @@ class TradeOrchestrator:
 
     def poll_once(self, lookback_bars: int | None = None) -> dict[str, Any]:
         with self._lock:
+            if self._stop_requested.is_set():
+                return self._tick_result(
+                    status="stopping",
+                    row=None,
+                    decision=None,
+                    balance=None,
+                )
+
+            if self.mode == Mode.LIVE and self._active_limit_order is not None:
+                self._cancel_active_limit_order_locked(reason="reconcile_previous_tick")
+
             lookback = lookback_bars or max(self.strategy.warmup_bars() + 20, 200)
             candles = self.adapter.get_recent_closed_klines(
                 self.symbol, self.interval, lookback=lookback
@@ -215,37 +227,48 @@ class TradeOrchestrator:
             )
 
     def cancel_active_trades(self, reason: str) -> dict[str, Any]:
+        self._stop_requested.set()
+
         with self._lock:
-            self._stop_requested.set()
             canceled_order = self._cancel_active_limit_order_locked(reason=reason)
+
+            if self.mode == Mode.LIVE:
+                self._prepare_live_reduce_only_exit_locked(reason=reason)
+
             prior_position = self.position.to_dict() if self.position else None
 
             if self.position is None:
-                balance = self.session.get_state().get("balance_quote")
                 result = {
                     "closed_position": False,
                     "cancelled_open_order": canceled_order,
                     "reason": reason,
                     "position": None,
-                    "balance_quote": balance,
+                    "balance_quote": self.session.get_state().get("balance_quote"),
                 }
-                self.session.append_event(
-                    {
-                        "ts": utc_now_iso(),
-                        "type": "session_cancelled",
-                        **result,
-                    }
-                )
-                return result
+            else:
+                close_result = self._close_position_immediately_locked(reason=reason)
+                result = {
+                    "closed_position": self.position is None,
+                    "cancelled_open_order": canceled_order,
+                    "reason": reason,
+                    "prior_position": prior_position,
+                    **close_result,
+                }
 
-            close_result = self._close_position_immediately_locked(reason=reason)
-            result = {
-                "closed_position": True,
-                "cancelled_open_order": canceled_order,
-                "reason": reason,
-                "prior_position": prior_position,
-                **close_result,
-            }
+            if self.mode == Mode.LIVE:
+                remaining_orders = self.adapter.get_open_orders(self.symbol)
+                if remaining_orders:
+                    raise RecoverableExchangeError(
+                        f"Cannot complete cancellation: "
+                        f"{len(remaining_orders)} open orders remain "
+                        f"on {self.symbol}"
+                    )
+
+            if self.position is not None:
+                raise RecoverableExchangeError(
+                    f"Cannot complete cancellation: a position remains on {self.symbol}"
+                )
+
             self.session.append_event(
                 {
                     "ts": utc_now_iso(),
@@ -400,6 +423,29 @@ class TradeOrchestrator:
             "buy_level": action.buy_level,
             "sell_level": action.sell_level,
         }
+
+        if self._stop_requested.is_set():
+            return
+
+        if self.mode == Mode.LIVE and action.kind in {
+            ActionKind.ENTER_LONG,
+            ActionKind.ENTER_SHORT,
+        }:
+            self._sync_live_state_from_exchange(
+                reason="pre_entry",
+                emit_event=False,
+            )
+
+            if self.position is not None:
+                self.session.append_event(
+                    {
+                        **event_base,
+                        "type": "ignored",
+                        "message": "existing_position_prevents_new_entry",
+                        "position": self.position.to_dict(),
+                    }
+                )
+                return
 
         if action.kind == ActionKind.ENTER_LONG:
             qty = self._compute_entry_qty(price)
@@ -896,7 +942,16 @@ class TradeOrchestrator:
                     },
                 }
             finally:
-                self._active_limit_order = None
+                status = str(final_limit_state.get("status", "")).upper()
+
+                if status in {
+                    "FILLED",
+                    "CANCELED",
+                    "EXPIRED",
+                    "EXPIRED_IN_MATCH",
+                    "REJECTED",
+                }:
+                    self._active_limit_order = None
 
         market_resp = self.adapter.place_market_order(
             self.symbol,
@@ -964,26 +1019,64 @@ class TradeOrchestrator:
             return float(book["ask_price"])
         raise ValueError(f"Unsupported side: {side}")
 
-    def _cancel_active_limit_order_locked(self, reason: str) -> dict[str, Any] | None:
-        if self.mode != Mode.LIVE or not self._active_limit_order:
+    def _cancel_active_limit_order_locked(
+        self,
+        reason: str,
+    ) -> dict[str, Any] | None:
+        if self.mode != Mode.LIVE or self._active_limit_order is None:
             return None
 
         order = dict(self._active_limit_order)
-        cancel_resp = self.adapter.cancel_order(self.symbol, int(order["order_id"]))
-        final_state = self.adapter.get_order(self.symbol, int(order["order_id"]))
+        order_id = int(order["order_id"])
+
+        terminal_statuses = {
+            "FILLED",
+            "CANCELED",
+            "EXPIRED",
+            "EXPIRED_IN_MATCH",
+            "REJECTED",
+        }
+
+        final_state = self.adapter.get_order(self.symbol, order_id)
+        status = str(final_state.get("status", "")).upper()
+        cancel_response = None
+
+        if status not in terminal_statuses:
+            try:
+                cancel_response = self.adapter.cancel_order(
+                    self.symbol,
+                    order_id,
+                )
+            except BinanceAPIError as exc:
+                # The order may have filled between the query and cancellation.
+                # Confirm its state instead of assuming cancellation succeeded.
+                if exc.code != -2011:
+                    raise
+
+            final_state = self.adapter.get_order(self.symbol, order_id)
+            status = str(final_state.get("status", "")).upper()
+
+        if status not in terminal_statuses:
+            raise RecoverableExchangeError(
+                f"Order {order_id} on {self.symbol} remains active "
+                f"after cancellation; status={status}"
+            )
+
         self._active_limit_order = None
+
+        self._sync_live_state_from_exchange(reason=f"{reason}_position_sync")
 
         event = {
             "ts": utc_now_iso(),
-            "type": "open_limit_order_cancelled",
+            "type": "pending_limit_order_reconciled",
             "reason": reason,
             "symbol": self.symbol,
-            "order_id": order["order_id"],
+            "order_id": order_id,
             "side": order["side"],
             "requested_qty": order["quantity"],
             "reduce_only": order["reduce_only"],
             "price": order["price"],
-            "cancel_response": cancel_resp,
+            "cancel_response": cancel_response,
             "final_state": final_state,
         }
         self.session.append_event(event)
