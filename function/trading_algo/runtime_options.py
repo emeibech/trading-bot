@@ -48,7 +48,7 @@ STRATEGY_REGISTRY: dict[str, StrategyRegistration] = {
     SqzMomReversalStrategy.__name__: StrategyRegistration(
         strategy_cls=SqzMomReversalStrategy,
         default_params={
-            "stop_loss_pct": 0.045,
+            "stop_loss_pct": 0.036,
             "take_profit_pct": 0.0,
             "retrace_frac": 0.13,
         },

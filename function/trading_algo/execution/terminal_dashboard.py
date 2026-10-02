@@ -421,18 +421,6 @@ class TradingDashboard:
 
         self._row(table, "Signal", signal.upper(), signal_style)
         self._row(table, "Momentum", self._number(tick.get("momentum"), 6))
-        self._row(
-            table,
-            "Long entry momentum target",
-            self._number(tick.get("buy_level"), 6),
-            "green",
-        )
-        self._row(
-            table,
-            "Short entry momentum target",
-            self._number(tick.get("sell_level"), 6),
-            "red",
-        )
 
         stop_price = None
         take_price = None
