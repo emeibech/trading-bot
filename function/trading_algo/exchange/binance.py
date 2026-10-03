@@ -635,17 +635,29 @@ class BinanceUsdmFuturesAdapter(BinanceRestAdapter):
         )
 
     def place_market_order(
-        self, symbol: str, side: str, quantity: float, reduce_only: bool = False
+        self,
+        symbol: str,
+        side: str,
+        quantity: float,
+        reduce_only: bool = False,
     ) -> dict:
         params = {
             "symbol": symbol,
             "side": side.upper(),
             "type": "MARKET",
             "quantity": quantity,
+            "newOrderRespType": "RESULT",
         }
+
         if reduce_only:
             params["reduceOnly"] = "true"
-        return self._request("POST", "/fapi/v1/order", params=params, signed=True)
+
+        return self._request(
+            "POST",
+            "/fapi/v1/order",
+            params=params,
+            signed=True,
+        )
 
     def place_limit_order(
         self,

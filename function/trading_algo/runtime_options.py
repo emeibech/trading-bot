@@ -35,6 +35,7 @@ _RESERVED_TOP_LEVEL_KEYS = {
     "leverage",
     "interval",
     "market_type",
+    "exchange_req_max_retries",
 }
 
 
