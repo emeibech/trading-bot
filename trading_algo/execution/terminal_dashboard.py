@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-import math
 import threading
 from collections import deque
 from copy import deepcopy
@@ -16,7 +15,8 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from ..utils import seconds_until_next_interval_boundary
+from .dashboard_view import DashboardSection, build_dashboard_view
+from .html_dashboard import render_dashboard_page
 
 
 class TradingDashboard:
@@ -158,68 +158,65 @@ class TradingDashboard:
                 border_style="red",
             )
 
-    def _render(self):
+    def clear_snapshot(self) -> None:
+        """Forget a session that failed before its trading thread started."""
+        with self._state_lock:
+            self._snapshot = {}
+            self._activity.clear()
+
+    def render_html(self, *, bg: str | None = None) -> str:
+        """Render cached state without exchange/storage I/O or session locks."""
         with self._state_lock:
             snapshot = deepcopy(self._snapshot)
             activity = list(self._activity)
 
-        session = snapshot.get("session", {})
-        tick = snapshot.get("tick", {})
-        position = snapshot.get("position")
-        candle = tick.get("candle") or {}
-        quote_asset = snapshot.get("quote_asset", "")
+        if not snapshot.get("session", {}).get("active"):
+            return render_dashboard_page(None, bg=bg)
 
-        failed_ticks = session.get("consecutive_failed_ticks", 0)
-        status = session.get("status", "running")
-        display_status = (
-            "recovering" if status == "running" and failed_ticks else status
-        )
+        # Redact the copied snapshot, preserving private terminal/log details.
+        if snapshot["session"].get("last_error"):
+            snapshot["session"]["last_error"] = (
+                "Session error. Details are available in the private service logs."
+            )
 
-        status_style = {
-            "running": "green",
-            "recovering": "yellow",
-            "stopping": "yellow",
-            "cancelled": "dim",
-            "failed": "red",
-        }.get(display_status, "white")
+        try:
+            view = build_dashboard_view(snapshot, activity)
+            return render_dashboard_page(view, bg=bg)
+        except Exception:
+            logging.getLogger(__name__).exception("Could not render HTML dashboard")
+            return render_dashboard_page(
+                None,
+                bg=bg,
+                message="Dashboard temporarily unavailable.",
+            )
 
-        header = Text()
+    def _render_snapshot(
+        self,
+        snapshot: dict[str, Any],
+        activity: list[tuple[str, str, str]],
+        *,
+        width: int,
+    ):
+        view = build_dashboard_view(snapshot, activity)
+
+        header = Text(view.title, style="bold cyan")
         header.append(
-            f"{session.get('symbol', '—')}  ",
-            style="bold cyan",
+            f"  {view.status}",
+            style=f"bold {view.status_style}",
         )
-        header.append(
-            f"{str(session.get('mode', '—')).upper()}  "
-            f"{session.get('interval', '—')}  "
-            f"configured leverage {session.get('leverage', '—')}x  ",
-        )
-        header.append(display_status.upper(), style=f"bold {status_style}")
-
         header_panel = Panel(
             Group(
                 header,
-                Text(
-                    f"Strategy: {session.get('strategy_name', '—')}  |  "
-                    f"Market: {session.get('market_type', '—')}",
-                    style="dim",
-                ),
+                Text(view.subtitle, style="dim"),
             ),
-            border_style=status_style,
+            border_style=view.status_style,
         )
 
-        position_panel = self._position_panel(
-            position=position,
-            candle=candle,
-            mode=session.get("mode"),
-            quote_asset=quote_asset,
-        )
-        strategy_panel = self._strategy_panel(
-            snapshot=snapshot,
-            tick=tick,
-            position=position,
+        position_panel, strategy_panel, health_panel = (
+            self._section_panel(section) for section in view.sections
         )
 
-        if self._console.size.width >= 110:
+        if width >= 110:
             main = Columns(
                 [position_panel, strategy_panel],
                 equal=True,
@@ -228,74 +225,11 @@ class TradingDashboard:
         else:
             main = Group(position_panel, strategy_panel)
 
-        health = self._table()
-        balance = tick.get("balance_quote")
-        if balance is None:
-            balance = session.get("state", {}).get("balance_quote")
-
-        balance_label = (
-            "Available quote balance"
-            if session.get("mode") == "live"
-            else "Paper equity"
-        )
-        self._row(
-            health,
-            balance_label,
-            f"{self._number(balance, 4)} {quote_asset}",
-        )
-        self._row(health, "Last tick", tick.get("status", "waiting"))
-        self._row(
-            health,
-            "Snapshot observed",
-            tick.get("observed_at") or session.get("started_at", "—"),
-        )
-        self._row(
-            health,
-            "Snapshot age",
-            self._snapshot_age(tick.get("observed_at")),
-        )
-        self._row(
-            health,
-            "Candle closed (UTC)",
-            self._timestamp(candle.get("close_time")),
-        )
-        self._row(
-            health,
-            "Candle O / H / L / C",
-            " / ".join(
-                self._number(candle.get(key), 4)
-                for key in ("open", "high", "low", "close_price")
-            ),
-        )
-        self._row(health, "Candle volume", self._number(candle.get("volume"), 4))
-        self._row(
-            health,
-            "Failed ticks",
-            f"{failed_ticks}/3",
-            "yellow" if failed_ticks else "green",
-        )
-        self._row(
-            health,
-            "Request retries",
-            str(session.get("exchange_req_max_retries", 5)),
-        )
-
-        if status == "running":
-            wait_seconds = seconds_until_next_interval_boundary(session["interval"]) + 2
-            self._row(
-                health,
-                "Next scheduled candle poll",
-                f"~{int(wait_seconds)} seconds",
-            )
-
-        if session.get("last_error"):
-            self._row(health, "Last error", session["last_error"], "red")
-
         activity_table = Table.grid(padding=(0, 2))
         activity_table.add_column(style="dim", no_wrap=True)
         activity_table.add_column()
 
-        for timestamp, message, style in activity:
+        for timestamp, message, style in view.activity:
             activity_table.add_row(
                 Text(timestamp),
                 Text(message, style=style),
@@ -304,7 +238,7 @@ class TradingDashboard:
         return Group(
             header_panel,
             main,
-            Panel(health, title="Market / session health", border_style="blue"),
+            health_panel,
             Panel(
                 activity_table,
                 title="Recent activity · UTC",
@@ -317,219 +251,31 @@ class TradingDashboard:
             ),
         )
 
-    def _position_panel(
-        self,
-        *,
-        position: dict[str, Any] | None,
-        candle: dict[str, Any],
-        mode: str | None,
-        quote_asset: str,
-    ) -> Panel:
-        table = self._table()
-
-        if position is None:
-            self._row(table, "Position", "FLAT", "bold cyan")
-            self._row(table, "Unrealized PnL", f"0.0000 {quote_asset}")
-            self._row(
-                table,
-                "Last closed price",
-                self._number(candle.get("close_price"), 4),
-            )
-            return Panel(table, title="Position", border_style="cyan")
-
-        side = position["side"]
-        side_style = "green" if side == "long" else "red"
-
-        price = position.get("mark_price")
-        pnl = position.get("unrealized_pnl")
-
-        if mode == "live" and pnl is not None:
-            pnl_source = "Binance position snapshot"
-            price_label = "Binance mark price"
-        else:
-            price = candle.get("close_price")
-            pnl_source = "Estimate at last candle close"
-            price_label = "Last closed price"
-
-            if price is not None:
-                direction = 1 if side == "long" else -1
-                pnl = direction * (price - position["entry_price"]) * position["qty"]
-            else:
-                pnl = None
-
-        pnl_style = "dim" if pnl is None else "green" if pnl >= 0 else "red"
-
-        self._row(table, "Position", side.upper(), f"bold {side_style}")
-        self._row(table, "Quantity", self._number(position["qty"], 8))
-        self._row(table, "Entry price", self._number(position["entry_price"], 4))
-        self._row(table, price_label, self._number(price, 4))
-        self._row(
-            table,
-            "Unrealized PnL",
-            f"{self._number(pnl, 4, signed=True)} {quote_asset}",
-            f"bold {pnl_style}",
-        )
-        self._row(table, "PnL source", pnl_source)
-        self._row(
-            table,
-            "Position notional",
-            (
-                f"{self._number(position['qty'] * price, 4)} {quote_asset}"
-                if price is not None
-                else "—"
-            ),
-        )
-
-        liquidation_price = position.get("liquidation_price")
-        self._row(
-            table,
-            "Liquidation price",
-            self._number(
-                liquidation_price
-                if liquidation_price and liquidation_price > 0
-                else None,
-                4,
-            ),
-        )
-        self._row(
-            table,
-            "Position metrics observed",
-            self._timestamp(position.get("observed_at_ms")),
-        )
-
-        return Panel(
-            table,
-            title="Position",
-            border_style=side_style,
-        )
-
-    def _strategy_panel(
-        self,
-        *,
-        snapshot: dict[str, Any],
-        tick: dict[str, Any],
-        position: dict[str, Any] | None,
-    ) -> Panel:
-        table = self._table()
-
-        signal = tick.get("signal") or "—"
-        signal_style = {
-            "buy": "green",
-            "sell": "red",
-            "hold": "dim",
-        }.get(signal, "white")
-
-        self._row(table, "Signal", signal.upper(), signal_style)
-        self._row(table, "Momentum", self._number(tick.get("momentum"), 6))
-
-        stop_price = None
-        take_price = None
-
-        if position is not None:
-            side = position["side"]
-            exit_target = (
-                tick.get("sell_level") if side == "long" else tick.get("buy_level")
-            )
-            self._row(
-                table,
-                "Exit / reversal momentum target",
-                self._number(exit_target, 6),
-            )
-
-            direction = 1 if side == "long" else -1
-            entry_price = position["entry_price"]
-            stop_pct = snapshot.get("stop_loss_pct")
-            take_pct = snapshot.get("take_profit_pct")
-
-            if stop_pct is not None and stop_pct > 0:
-                stop_price = entry_price * (1 - direction * stop_pct)
-
-            if take_pct is not None and take_pct > 0:
-                take_price = entry_price * (1 + direction * take_pct)
-
-        self._row(
-            table,
-            "Configured stop price",
-            self._number(stop_price, 4),
-            "yellow",
-        )
-        self._row(
-            table,
-            "Configured take-profit price",
-            self._number(take_price, 4),
-            "green",
-        )
-
-        self._row(
-            table,
-            "Threshold note",
-            "Targets are dynamic. Crossing and position rules still apply.",
-        )
-
-        return Panel(
-            table,
-            title="Strategy targets",
-            border_style="magenta",
-        )
-
     @staticmethod
-    def _table() -> Table:
+    def _section_panel(section: DashboardSection) -> Panel:
         table = Table.grid(padding=(0, 2), expand=True)
         table.add_column(style="dim", ratio=1)
         table.add_column(ratio=2, overflow="fold")
-        return table
 
-    @staticmethod
-    def _row(
-        table: Table,
-        label: str,
-        value: Any,
-        style: str = "",
-    ) -> None:
-        table.add_row(
-            Text(label),
-            Text(str(value), style=style),
+        for row in section.rows:
+            table.add_row(
+                Text(row.label),
+                Text(row.value, style=row.style),
+            )
+
+        return Panel(
+            table,
+            title=section.title,
+            border_style=section.style,
         )
 
-    @staticmethod
-    def _number(
-        value: Any,
-        decimals: int = 4,
-        *,
-        signed: bool = False,
-    ) -> str:
-        if value is None:
-            return "—"
+    def _render(self):
+        with self._state_lock:
+            snapshot = deepcopy(self._snapshot)
+            activity = list(self._activity)
 
-        number = float(value)
-        if not math.isfinite(number):
-            return "—"
-
-        sign = "+" if signed else ""
-        return format(number, f"{sign},.{decimals}f")
-
-    @staticmethod
-    def _timestamp(timestamp_ms: int | None) -> str:
-        if timestamp_ms is None:
-            return "—"
-
-        return datetime.fromtimestamp(
-            timestamp_ms / 1000,
-            tz=UTC,
-        ).strftime("%Y-%m-%d %H:%M:%S UTC")
-
-    @staticmethod
-    def _snapshot_age(observed_at: str | None) -> str:
-        if not observed_at:
-            return "—"
-
-        timestamp = datetime.fromisoformat(observed_at)
-        if timestamp.tzinfo is None:
-            timestamp = timestamp.replace(tzinfo=UTC)
-
-        age_seconds = max(
-            int((datetime.now(UTC) - timestamp).total_seconds()),
-            0,
+        return self._render_snapshot(
+            snapshot,
+            activity,
+            width=self._console.size.width,
         )
-        minutes, seconds = divmod(age_seconds, 60)
-        return f"{minutes}m {seconds}s"

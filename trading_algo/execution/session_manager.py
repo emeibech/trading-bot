@@ -127,6 +127,7 @@ class ActiveTradingSessionManager:
                 handle.end_reason = "thread_start_failed"
                 self._show_dashboard(handle, finish=True)
                 self._active = None
+                self._dashboard.clear_snapshot()
                 raise
 
             return 200, {
@@ -372,3 +373,7 @@ class ActiveTradingSessionManager:
                 "Could not update terminal dashboard",
                 exc_info=True,
             )
+
+    def render_dashboard_html(self, *, bg: str | None = None) -> str:
+        """Read the cached display without taking the session-operation lock."""
+        return self._dashboard.render_html(bg=bg)

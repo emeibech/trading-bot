@@ -6,10 +6,11 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import parse_qs
 
 from fastapi import FastAPI, Request, Response
+from fastapi.responses import HTMLResponse
 from starlette.requests import ClientDisconnect
 
 from .backtesting.backtester import Backtester
@@ -73,6 +74,29 @@ async def handle(request: Request) -> Response:
     except Exception:
         logger.exception("Request failed for mode=%s", mode)
         return _json_response(500, {"error": "internal server error"})
+
+
+@app.get("/session", response_class=HTMLResponse)
+async def session_dashboard(
+    bg: Literal["dark", "light"] | None = None,
+) -> HTMLResponse:
+    content = await asyncio.to_thread(
+        SESSION_MANAGER.render_dashboard_html,
+        bg=bg,
+    )
+
+    return HTMLResponse(
+        content=content,
+        headers={
+            "Cache-Control": "no-store",
+            "Content-Security-Policy": (
+                "default-src 'none'; style-src 'unsafe-inline'; "
+                "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+            ),
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+        },
+    )
 
 
 async def _dispatch(
