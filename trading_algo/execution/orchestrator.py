@@ -15,7 +15,6 @@ from ..exchange.errors import (
     OrderSubmissionUncertain,
     RecoverableExchangeError,
 )
-from ..execution.paper_broker import PaperBroker
 from ..models import (
     ActionKind,
     MarketType,
@@ -30,6 +29,7 @@ from ..models import (
 from ..storage.session_store import SessionStore
 from ..strategies.base import Strategy
 from ..utils import normalize_interval, now_ms, utc_now_iso
+from .paper_broker import PaperBroker
 
 _EPSILON = 1e-12
 

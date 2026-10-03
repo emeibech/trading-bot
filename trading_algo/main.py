@@ -3,159 +3,153 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import Any
 from urllib.parse import parse_qs
 
-from .trading_algo.backtesting.backtester import Backtester
-from .trading_algo.backtesting.date_range import BacktestDateRange
-from .trading_algo.config import AppConfig
-from .trading_algo.exchange.base import ExchangeAdapter
-from .trading_algo.exchange.binance import build_binance_adapter
-from .trading_algo.execution.orchestrator import TradeOrchestrator
-from .trading_algo.execution.session_manager import ActiveTradingSessionManager
-from .trading_algo.models import Mode
-from .trading_algo.runtime_options import RunOptions, parse_run_options
-from .trading_algo.storage.session_store import SessionStore
+from fastapi import FastAPI, Request, Response
+from starlette.requests import ClientDisconnect
+
+from .backtesting.backtester import Backtester
+from .backtesting.date_range import BacktestDateRange
+from .config import AppConfig
+from .exchange.base import ExchangeAdapter
+from .exchange.binance import build_binance_adapter
+from .execution.orchestrator import TradeOrchestrator
+from .execution.session_manager import ActiveTradingSessionManager
+from .models import Mode
+from .runtime_options import RunOptions, parse_run_options
+from .storage.session_store import SessionStore
 
 logger = logging.getLogger(__name__)
 
 SESSION_MANAGER = ActiveTradingSessionManager()
 
 
-def new():
-    return Function()
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    logger.info("Service starting")
+    app.state.config = AppConfig.from_env()
+
+    try:
+        yield
+    finally:
+        logger.info("Service stopping")
+        await asyncio.to_thread(SESSION_MANAGER.shutdown)
 
 
-class Function:
-    def __init__(self):
-        self.config = AppConfig.from_env()
+app = FastAPI(
+    title="Trading Bot",
+    lifespan=lifespan,
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+    redirect_slashes=False,
+)
 
-    async def handle(self, scope, receive, send):
-        mode = self._request_mode(scope)
 
-        try:
-            if mode == "cancel":
-                status, payload = await asyncio.to_thread(cancel_trade_session)
-            else:
-                body = await self._read_json_body(receive)
-                options = parse_run_options(body)
-                status, payload = await self._dispatch(mode, options)
+@app.post("/")
+async def handle(request: Request) -> Response:
+    mode = _request_mode(request.scope)
 
-            await self._send_json(send, status, payload)
-        except ValueError as exc:
-            await self._send_json(send, 400, {"error": str(exc)})
-        except Exception:
-            logger.exception("Request failed for mode=%s", mode)
-            await self._send_json(send, 500, {"error": "internal server error"})
-
-    async def _dispatch(
-        self,
-        mode: str,
-        options: RunOptions,
-    ) -> tuple[int, dict]:
-        config = self.config
-
-        if options.exchange_req_max_retries is not None:
-            config = replace(
-                config,
-                exchange_req_max_retries=options.exchange_req_max_retries,
-            )
-
-        if mode == "mock":
-            return await asyncio.to_thread(
-                start_trade_session,
-                config,
-                Mode.MOCK,
+    try:
+        if mode == "cancel":
+            # Cancellation intentionally ignores the request body.
+            status, payload = await asyncio.to_thread(cancel_trade_session)
+        else:
+            body = await _read_json_body(request)
+            options = parse_run_options(body)
+            status, payload = await _dispatch(
+                request.app.state.config,
+                mode,
                 options,
             )
 
-        if mode == "live":
-            return await asyncio.to_thread(
-                start_trade_session,
-                config,
-                Mode.LIVE,
-                options,
-            )
+        return _json_response(status, payload)
+    except ValueError as exc:
+        return _json_response(400, {"error": str(exc)})
+    except Exception:
+        logger.exception("Request failed for mode=%s", mode)
+        return _json_response(500, {"error": "internal server error"})
 
-        if mode == "backtest":
-            result = await asyncio.to_thread(
-                run_backtest,
-                config,
-                options,
-            )
-            return 200, {"mode": mode, "result": result}
 
-        raise ValueError("invalid mode; expected one of: mock, live, backtest, cancel")
-
-    def start(self, cfg):
-        logger.info("Function starting")
-        self.config = AppConfig.from_mapping(cfg)
-
-    def stop(self):
-        logger.info("Function stopping")
-        SESSION_MANAGER.shutdown()
-
-    def alive(self):
-        return True, "Alive"
-
-    def ready(self):
-        return True, "Ready"
-
-    @staticmethod
-    def _request_mode(scope) -> str:
-        query = parse_qs(scope.get("query_string", b"").decode("utf-8"))
-        return (query.get("mode", ["mock"])[0] or "mock").strip().lower()
-
-    @staticmethod
-    async def _read_json_body(receive) -> dict:
-        body = bytearray()
-
-        while True:
-            message = await receive()
-
-            if message["type"] == "http.disconnect":
-                raise ValueError("client disconnected before request body was received")
-
-            if message["type"] != "http.request":
-                continue
-
-            body.extend(message.get("body", b""))
-            if not message.get("more_body", False):
-                break
-
-        if not body:
-            return {}
-
-        try:
-            payload = json.loads(body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ValueError("request body must be valid UTF-8 JSON") from exc
-
-        if not isinstance(payload, dict):
-            raise TypeError("request body must be a JSON object")
-
-        return payload
-
-    @staticmethod
-    async def _send_json(send, status: int, payload: dict) -> None:
-        body = json.dumps(payload, default=str).encode("utf-8")
-
-        await send(
-            {
-                "type": "http.response.start",
-                "status": status,
-                "headers": [
-                    [b"content-type", b"application/json"],
-                ],
-            }
+async def _dispatch(
+    config: AppConfig,
+    mode: str,
+    options: RunOptions,
+) -> tuple[int, dict]:
+    if options.exchange_req_max_retries is not None:
+        config = replace(
+            config,
+            exchange_req_max_retries=options.exchange_req_max_retries,
         )
-        await send(
-            {
-                "type": "http.response.body",
-                "body": body,
-            }
+
+    if mode == "mock":
+        return await asyncio.to_thread(
+            start_trade_session,
+            config,
+            Mode.MOCK,
+            options,
         )
+
+    if mode == "live":
+        return await asyncio.to_thread(
+            start_trade_session,
+            config,
+            Mode.LIVE,
+            options,
+        )
+
+    if mode == "backtest":
+        result = await asyncio.to_thread(
+            run_backtest,
+            config,
+            options,
+        )
+        return 200, {"mode": mode, "result": result}
+
+    raise ValueError("invalid mode; expected one of: mock, live, backtest, cancel")
+
+
+def _request_mode(scope: dict[str, Any]) -> str:
+    query = parse_qs(scope.get("query_string", b"").decode("utf-8"))
+    return (query.get("mode", ["mock"])[0] or "mock").strip().lower()
+
+
+async def _read_json_body(request: Request) -> dict:
+    try:
+        body = await request.body()
+    except ClientDisconnect as exc:
+        raise ValueError(
+            "client disconnected before request body was received"
+        ) from exc
+
+    if not body:
+        return {}
+
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("request body must be valid UTF-8 JSON") from exc
+
+    # Preserve the original TypeError-to-500 behavior.
+    if not isinstance(payload, dict):
+        raise TypeError("request body must be a JSON object")
+
+    return payload
+
+
+def _json_response(status: int, payload: dict) -> Response:
+    # Preserve string conversion for dates, paths, and other custom values.
+    body = json.dumps(payload, default=str).encode("utf-8")
+
+    return Response(
+        content=body,
+        status_code=status,
+        media_type="application/json",
+    )
 
 
 def build_trade_orchestrator(
