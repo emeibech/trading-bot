@@ -19,8 +19,8 @@ _DEFAULT_SYMBOL = "ETHUSDC"
 _DEFAULT_LEVERAGE = 10
 _DEFAULT_INTERVAL = "15m"
 _DEFAULT_MARKET_TYPE = MarketType.USDM_FUTURES
-_DEFAULT_SIZE_MODE = SizeMode.BASE_QTY
-_DEFAULT_SIZE_VALUE = 0.3
+_DEFAULT_SIZE_MODE = SizeMode.QUOTE_VALUE
+_DEFAULT_SIZE_VALUE = 800
 
 _SUPPORTED_MARKET_TYPES = {
     MarketType.SPOT,
@@ -50,7 +50,7 @@ STRATEGY_REGISTRY: dict[str, StrategyRegistration] = {
         default_params={
             "stop_loss_pct": 0.036,
             "take_profit_pct": 0.0,
-            "retrace_frac": 0.13,
+            "retrace_frac": 0.17,
         },
     ),
 }
