@@ -229,14 +229,6 @@ class ActiveTradingSessionManager:
                 },
             }
 
-    def shutdown(self) -> None:
-        try:
-            status, _ = self.cancel()
-            if status != 200:
-                logger.error("Shutdown cleanup incomplete; session remains reserved")
-        except Exception:
-            logger.exception("Failed to cancel active session during shutdown")
-
     def _run_session(self, handle: ActiveSessionHandle) -> None:
         logger.info(
             "Trading session started: %s %s %s",

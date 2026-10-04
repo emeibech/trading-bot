@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import Any, Literal
@@ -30,15 +30,14 @@ SESSION_MANAGER = ActiveTradingSessionManager()
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     logger.info("Service starting")
     app.state.config = AppConfig.from_env()
 
     try:
         yield
     finally:
-        logger.info("Service stopping")
-        await asyncio.to_thread(SESSION_MANAGER.shutdown)
+        logger.info("Service stopped")
 
 
 app = FastAPI(
