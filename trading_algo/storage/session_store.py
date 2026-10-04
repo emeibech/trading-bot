@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 import threading
 import uuid
 from datetime import date, datetime
@@ -12,6 +14,17 @@ from ..utils import utc_now_iso
 
 
 class SessionStore:
+    """Persist session data, clearing event history at 3,000 events.
+
+    The event that reaches the threshold is discarded along with the entire
+    history. State and other session fields are preserved.
+
+    Each session file must have a single writer; locking applies only to
+    operations through this instance.
+    """
+
+    EVENT_PURGE_THRESHOLD = 3_000
+
     def __init__(
         self,
         project_dir: Path,
@@ -30,7 +43,11 @@ class SessionStore:
         self.session_id = session_id or str(uuid.uuid4())
         self.path = self.dir / f"{self.session_id}.json"
 
-        if not self.path.exists():
+        if self.path.exists():
+            payload = self._read()
+            if len(payload["events"]) >= self.EVENT_PURGE_THRESHOLD:
+                self._write(payload)
+        else:
             self._write(
                 {
                     "session_id": self.session_id,
@@ -51,7 +68,7 @@ class SessionStore:
 
     @staticmethod
     def _json_default(value: Any) -> str:
-        # Dates are persisted as ISO 8601 strings; datetime offsets are preserved.
+        # Dates use ISO 8601; datetime offsets are preserved.
         if isinstance(value, (datetime, date)):
             return value.isoformat()
 
@@ -60,17 +77,40 @@ class SessionStore:
         )
 
     def _read(self) -> dict[str, Any]:
-        with self._lock:
-            return json.loads(self.path.read_text(encoding="utf-8"))
+        with self._lock, self.path.open("r", encoding="utf-8") as file:
+            return json.load(file)
 
     def _write(self, payload: dict[str, Any]) -> None:
         with self._lock:
-            serialized = json.dumps(
-                payload,
-                indent=2,
-                default=self._json_default,
-            )
-            self.path.write_text(serialized, encoding="utf-8")
+            # Centralize the purge policy so it applies to every persisted update.
+            if len(payload["events"]) >= self.EVENT_PURGE_THRESHOLD:
+                payload["events"].clear()
+
+            temporary_path: Path | None = None
+            try:
+                # Same-directory replacement stays on the same filesystem.
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=self.dir,
+                    prefix=f".{self.path.name}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as file:
+                    temporary_path = Path(file.name)
+                    json.dump(
+                        payload,
+                        file,
+                        indent=2,
+                        default=self._json_default,
+                    )
+                    file.flush()
+                    os.fsync(file.fileno())
+
+                os.replace(temporary_path, self.path)
+            finally:
+                if temporary_path is not None:
+                    temporary_path.unlink(missing_ok=True)
 
     def get_state(self) -> dict[str, Any]:
         return self._read()["state"]
