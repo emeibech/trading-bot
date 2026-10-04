@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -238,19 +239,21 @@ class ActiveTradingSessionManager:
         )
 
         try:
-            if not handle.stop_event.is_set():
-                self._poll_once(handle)
-
             while not handle.stop_event.is_set():
-                wait_seconds = (
+                # Capture the next scheduled tick BEFORE execution blocks.
+                # If execution crosses it, poll again immediately instead of
+                # waiting for another boundary and skipping the latest candle.
+                next_tick_at = time.monotonic() + (
                     seconds_until_next_interval_boundary(handle.orchestrator.interval)
                     + _SESSION_TICK_GRACE_SECONDS
                 )
 
-                if handle.stop_event.wait(timeout=wait_seconds):
-                    break
-
                 self._poll_once(handle)
+
+                if handle.stop_event.wait(
+                    timeout=max(next_tick_at - time.monotonic(), 0.0)
+                ):
+                    break
 
             if handle.status != "failed":
                 handle.status = "stopping"
@@ -273,7 +276,7 @@ class ActiveTradingSessionManager:
                         "session_id": handle.metadata["session_id"],
                         "reason": handle.end_reason,
                         "last_error": handle.last_error,
-                        "consecutive_failed_ticks": (handle.consecutive_failed_ticks),
+                        "consecutive_failed_ticks": handle.consecutive_failed_ticks,
                     }
                 )
             except Exception:

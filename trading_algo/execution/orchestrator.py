@@ -28,7 +28,7 @@ from ..models import (
 )
 from ..storage.session_store import SessionStore
 from ..strategies.base import Strategy
-from ..utils import normalize_interval, now_ms, utc_now_iso
+from ..utils import interval_to_ms, normalize_interval, now_ms, utc_now_iso
 from .paper_broker import PaperBroker
 
 _EPSILON = 1e-12
@@ -936,104 +936,144 @@ class TradeOrchestrator:
             )
 
         poll_seconds = self.config.live_order_status_poll_seconds
-        timeout_seconds = self.config.live_limit_order_timeout_seconds
-
         if not math.isfinite(poll_seconds) or poll_seconds <= 0:
             raise ValueError(
                 "live_order_status_poll_seconds must be positive and finite"
             )
 
-        if not math.isfinite(timeout_seconds) or timeout_seconds < 0:
-            raise ValueError(
-                "live_limit_order_timeout_seconds must be non-negative and finite"
+        execution_seconds = interval_to_ms(self.interval) / 1000.0
+        if execution_seconds <= 0:
+            raise ValueError("execution interval must be positive")
+
+        # Fixed for the entire execution; rejections and replacements do not reset it.
+        deadline = time.monotonic() + execution_seconds
+        reprice_seconds = 5.0
+        requested_decimal = Decimal(str(requested_qty))
+        executed_decimal = Decimal(0)
+        epsilon_decimal = Decimal(str(_EPSILON))
+        step = Decimal(str(self.rules.step_size))
+
+        avg_price: float | None = None
+        limit_responses: list[dict[str, Any]] = []
+        market_details: dict[str, Any] | None = None
+        last_reject: str | None = None
+
+        def remaining_quantity() -> float:
+            remaining = requested_decimal - executed_decimal
+            if remaining < -epsilon_decimal:
+                raise OrderSubmissionUncertain(
+                    "Orders report more execution than requested; "
+                    "verify Binance state before submitting another order"
+                )
+
+            remaining = max(remaining, Decimal(0))
+            if step > 0:
+                remaining = (remaining // step) * step
+            return float(remaining)
+
+        def account_execution(execution: dict[str, Any]) -> None:
+            nonlocal executed_decimal, avg_price
+
+            filled = Decimal(str(execution["executed_qty"]))
+            new_total = executed_decimal + filled
+            if new_total > requested_decimal + epsilon_decimal:
+                raise OrderSubmissionUncertain(
+                    "Orders report more execution than requested; "
+                    "verify Binance state before submitting another order"
+                )
+
+            avg_price = self._weighted_avg_price(
+                qty_a=float(executed_decimal),
+                price_a=avg_price,
+                qty_b=float(filled),
+                price_b=execution["avg_price"],
             )
+            executed_decimal = new_total
 
-        deadline = time.monotonic() + timeout_seconds
-        last_reject: BinanceAPIError | None = None
-
-        while time.monotonic() < deadline:
-            if self._stop_requested.is_set():
-                return {
-                    **empty_execution,
-                    "policy": "post_only_limit_aborted",
-                    "status": "ABORTED",
-                }
+        while not self._stop_requested.is_set() and time.monotonic() < deadline:
+            remaining_qty = remaining_quantity()
+            if remaining_qty <= _EPSILON:
+                break
 
             book = self.adapter.get_book_ticker(self.symbol)
-            limit_price = self._post_only_limit_price(
-                side=side,
-                book=book,
-            )
+            limit_price = self._post_only_limit_price(side=side, book=book)
 
-            if self._stop_requested.is_set():
-                return {
-                    **empty_execution,
-                    "policy": "post_only_limit_aborted",
-                    "status": "ABORTED",
-                }
+            # A book request can consume the remainder of the execution window.
+            if self._stop_requested.is_set() or time.monotonic() >= deadline:
+                break
 
             try:
                 placement = self.adapter.place_limit_order(
                     self.symbol,
                     side,
-                    requested_qty,
+                    remaining_qty,
                     limit_price,
                     reduce_only=reduce_only,
                     post_only=True,
                 )
             except BinanceAPIError as exc:
-                if exc.code != -5022:
+                # Spot uses -2010 for multiple errors: only this specific message
+                # identifies a definitive post-only rejection.
+                spot_post_only_reject = (
+                    self.market_type == MarketType.SPOT
+                    and exc.code == -2010
+                    and "order would immediately match and take" in str(exc).lower()
+                )
+                if exc.code != -5022 and not spot_post_only_reject:
                     raise
 
-                last_reject = exc
-                remaining_seconds = max(
-                    deadline - time.monotonic(),
-                    0.0,
+                last_reject = str(exc)
+                self._stop_requested.wait(
+                    timeout=min(
+                        reprice_seconds,
+                        max(deadline - time.monotonic(), 0.0),
+                    )
                 )
-                self._stop_requested.wait(timeout=min(poll_seconds, remaining_seconds))
                 continue
 
-            order_id = int(placement["orderId"])
+            if placement.get("orderId") is None:
+                raise OrderSubmissionUncertain(
+                    "Limit placement response has no order ID; "
+                    "verify Binance orders and positions before resuming"
+                )
 
+            order_id = int(placement["orderId"])
             self._active_limit_order = {
                 "order_id": order_id,
                 "side": side,
-                "quantity": requested_qty,
+                "quantity": remaining_qty,
                 "reduce_only": reduce_only,
                 "price": limit_price,
             }
 
+            # Keep tracking until terminal state and execution are both confirmed.
+            # Any exception below leaves this order available for reconciliation.
             state = placement
+            reprice_at = min(
+                time.monotonic() + reprice_seconds,
+                deadline,
+            )
 
             while (
                 str(state.get("status", "")).upper()
                 not in self._TERMINAL_ORDER_STATUSES
             ):
-                remaining_seconds = deadline - time.monotonic()
-
-                if remaining_seconds <= 0:
+                wait_seconds = reprice_at - time.monotonic()
+                if wait_seconds <= 0:
                     break
 
-                if self._stop_requested.wait(
-                    timeout=min(poll_seconds, remaining_seconds)
-                ):
+                if self._stop_requested.wait(timeout=min(poll_seconds, wait_seconds)):
                     break
 
-                state = self.adapter.get_order(
-                    self.symbol,
-                    order_id,
-                )
+                state = self.adapter.get_order(self.symbol, order_id)
 
             final_state, cancel_response = self._settle_limit_order_locked(
                 order_id,
                 known_state=state,
             )
-
-            # Release tracking only after final execution is confirmed.
-            # Exceptions leave the order available for later reconciliation.
-            limit_execution = self._single_order_execution(
+            execution = self._single_order_execution(
                 policy="post_only_limit",
-                requested_qty=requested_qty,
+                requested_qty=remaining_qty,
                 response=final_state,
                 fallback_price=limit_price,
                 exchange_response={
@@ -1042,39 +1082,23 @@ class TradeOrchestrator:
                     "final": final_state,
                 },
             )
-
+            account_execution(execution)
+            limit_responses.append(execution["exchange_response"])
             self._active_limit_order = None
 
-            if self._stop_requested.is_set():
-                limit_execution["policy"] = "post_only_limit_stopped"
-                return limit_execution
-
-            # Avoid floating-point subtraction dropping a quantity step.
-            remaining = Decimal(str(requested_qty)) - Decimal(
-                str(limit_execution["executed_qty"])
-            )
-
-            if remaining < -Decimal(str(_EPSILON)):
-                raise OrderSubmissionUncertain(
-                    f"Order {order_id} reports more execution than requested; "
-                    "verify Binance state before submitting another order"
+            # Terminal unfilled orders can arrive immediately (e.g. GTX expiry).
+            # Avoid spinning through replacements faster than the intended cadence.
+            if remaining_quantity() > _EPSILON:
+                self._stop_requested.wait(
+                    timeout=max(reprice_at - time.monotonic(), 0.0)
                 )
 
-            remaining = max(remaining, Decimal(0))
-            step = Decimal(str(self.rules.step_size))
+        stopped = self._stop_requested.is_set()
+        remaining_qty = remaining_quantity()
 
-            if step > 0:
-                remaining = (remaining // step) * step
-
-            remaining_qty = float(remaining)
-
-            if remaining_qty <= _EPSILON:
-                return limit_execution
-
-            if self._stop_requested.is_set():
-                limit_execution["policy"] = "post_only_limit_stopped"
-                return limit_execution
-
+        # Only the fixed deadline permits market fallback. In particular, a stop
+        # or an untradable rounded remainder must not trigger an early market order.
+        if not stopped and remaining_qty > _EPSILON and time.monotonic() >= deadline:
             market_response = self.adapter.place_market_order(
                 self.symbol,
                 side,
@@ -1087,57 +1111,37 @@ class TradeOrchestrator:
                 response=market_response,
                 fallback_price=fallback_price,
             )
+            account_execution(market_execution)
+            market_details = market_execution["exchange_response"]
 
-            total_executed = (
-                limit_execution["executed_qty"] + market_execution["executed_qty"]
-            )
+        executed_qty = float(executed_decimal)
+        if executed_decimal + epsilon_decimal >= requested_decimal:
+            status = "FILLED"
+        elif stopped:
+            status = "STOPPED" if executed_qty > _EPSILON else "ABORTED"
+        elif executed_qty > _EPSILON:
+            status = "PARTIALLY_FILLED"
+        else:
+            status = "NOT_FILLED"
 
-            return {
-                "policy": "post_only_limit_then_market",
-                "requested_qty": requested_qty,
-                "executed_qty": total_executed,
-                "avg_price": self._weighted_avg_price(
-                    qty_a=limit_execution["executed_qty"],
-                    price_a=limit_execution["avg_price"],
-                    qty_b=market_execution["executed_qty"],
-                    price_b=market_execution["avg_price"],
-                ),
-                "status": (
-                    "FILLED"
-                    if total_executed + _EPSILON >= requested_qty
-                    else "PARTIALLY_FILLED"
-                ),
-                "exchange_response": {
-                    "limit": limit_execution["exchange_response"],
-                    "market_remainder": (market_execution["exchange_response"]),
-                },
-            }
+        policy = "post_only_limit_chase"
+        if stopped:
+            policy += "_stopped"
+        elif market_details is not None:
+            policy += "_then_market"
 
-        # No limit order was accepted before the deadline.
-        if self._stop_requested.is_set():
-            return {
-                **empty_execution,
-                "policy": "post_only_limit_aborted",
-                "status": "ABORTED",
-            }
-
-        response = self.adapter.place_market_order(
-            self.symbol,
-            side,
-            requested_qty,
-            reduce_only=reduce_only,
-        )
-        execution = self._single_order_execution(
-            policy="market_after_post_only_timeout",
-            requested_qty=requested_qty,
-            response=response,
-            fallback_price=fallback_price,
-        )
-
-        if last_reject is not None:
-            execution["post_only_reject"] = str(last_reject)
-
-        return execution
+        return {
+            "policy": policy,
+            "requested_qty": requested_qty,
+            "executed_qty": executed_qty,
+            "avg_price": avg_price,
+            "status": status,
+            "exchange_response": {
+                "limits": limit_responses,
+                "market_remainder": market_details,
+            },
+            "post_only_reject": last_reject,
+        }
 
     def _settle_limit_order_locked(
         self,
