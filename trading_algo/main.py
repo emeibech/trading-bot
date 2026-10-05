@@ -237,7 +237,11 @@ def run_backtest(config: AppConfig, options: RunOptions) -> dict:
         date_range.slices(options.backtest_interval),
         start=1,
     ):
-        slice_args = date_slice.backtester_args()
+        # Override only dates, preserving balance and fee settings for each run.
+        slice_args = {
+            **options.backtester_args,
+            **date_slice.backtester_args(),
+        }
 
         logger.info(
             "Starting backtest slice=%s start=%s end=%s",
@@ -303,6 +307,8 @@ def _run_backtest_range(
         sizing=options.sizing,
         start_date=backtester_args["start_date"],
         end_date=backtester_args["end_date"],
+        initial_balance=backtester_args.get("initial_balance"),
+        fee_bps=backtester_args.get("fee_bps"),
         leverage=options.leverage,
     )
 

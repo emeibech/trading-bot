@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from math import isfinite
 from typing import Any
 
 from .backtesting.date_range import BacktestDateRange, BacktestInterval
@@ -178,38 +179,56 @@ def _parse_sizing_spec(raw: Any) -> SizingSpec:
 
 def _parse_backtester_args(raw: Any) -> dict[str, Any]:
     if raw is None:
+        raw = {}
+    elif not isinstance(raw, Mapping):
+        raise ValueError("backtester_args must be a JSON object")
+
+    unknown = set(raw) - {
+        "start_date",
+        "end_date",
+        "initial_balance",
+        "fee_bps",
+    }
+    if unknown:
+        raise ValueError(
+            f"unsupported backtester_args keys: {', '.join(sorted(unknown))}"
+        )
+
+    has_start = raw.get("start_date") is not None
+    has_end = raw.get("end_date") is not None
+
+    if not has_start and has_end:
+        raise ValueError("backtester_args.end_date requires backtester_args.start_date")
+
+    if not has_start:
         args = {
             "start_date": _DEFAULT_BACKTEST_START_DATE,
             "end_date": _DEFAULT_BACKTEST_END_DATE,
         }
     else:
-        if not isinstance(raw, Mapping):
-            raise ValueError("backtester_args must be a JSON object")
+        args = {
+            "start_date": raw["start_date"],
+            "end_date": raw["end_date"] if has_end else datetime.now(UTC),
+        }
 
-        unknown = set(raw) - {"start_date", "end_date"}
-        if unknown:
-            raise ValueError(
-                f"unsupported backtester_args keys: {', '.join(sorted(unknown))}"
-            )
+    for key in ("initial_balance", "fee_bps"):
+        value = raw.get(key)
+        if value is None:
+            continue
 
-        has_start = raw.get("start_date") is not None
-        has_end = raw.get("end_date") is not None
+        error = f"backtester_args.{key} must be a finite non-negative number"
+        if isinstance(value, bool):
+            raise TypeError(error)
 
-        if not has_start and has_end:
-            raise ValueError(
-                "backtester_args.end_date requires backtester_args.start_date"
-            )
+        try:
+            value = float(value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(error) from exc
 
-        if not has_start:
-            args = {
-                "start_date": _DEFAULT_BACKTEST_START_DATE,
-                "end_date": _DEFAULT_BACKTEST_END_DATE,
-            }
-        else:
-            args = {
-                "start_date": raw["start_date"],
-                "end_date": raw["end_date"] if has_end else datetime.now(UTC),
-            }
+        if not isfinite(value) or value < 0:
+            raise ValueError(error)
+
+        args[key] = value
 
     # Validate before creating sessions or contacting the exchange.
     BacktestDateRange.from_dates(
