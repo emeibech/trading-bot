@@ -20,7 +20,7 @@ from .utils import interval_to_ms, normalize_interval
 
 _DEFAULT_BACKTEST_START_DATE = "2026-08-01"
 _DEFAULT_BACKTEST_END_DATE = "2026-09-28"
-_DEFAULT_STRATEGY_KEY = "BollingerRsiOversoldStrategy"
+_DEFAULT_STRATEGY_KEY = "SqzMomReversalStrategy"
 
 _DEFAULT_SYMBOL = "ETHUSDC"
 _DEFAULT_LEVERAGE = 10
