@@ -17,6 +17,7 @@ from ..utils import interval_to_ms, normalize_interval, now_ms
 from .base import ExchangeAdapter
 from .errors import (
     BinanceAPIError,
+    OrderLookupUncertain,
     OrderSubmissionUncertain,
     RecoverableExchangeError,
 )
@@ -25,6 +26,8 @@ logger = logging.getLogger(__name__)
 
 
 _EPSILON = 1e-12
+_ORDER_LOOKUP_ATTEMPTS = 4
+_ORDER_LOOKUP_RETRY_SECONDS = 0.5
 
 
 class BinanceRestAdapter(ExchangeAdapter):
@@ -467,6 +470,86 @@ class BinanceRestAdapter(ExchangeAdapter):
         message = str(exc)
         return "payload={'code': -5022" in message or '"code": -5022' in message
 
+    def _query_order(
+        self,
+        path: str,
+        symbol: str,
+        order_id: int,
+    ) -> dict[str, Any]:
+        """
+        Retry only a failed lookup, never the original order submission.
+
+        Persistent -2013 responses leave execution unresolved. They are not
+        interpreted as cancellation, rejection, or zero fills.
+        """
+        if isinstance(order_id, bool) or not isinstance(order_id, int) or order_id <= 0:
+            raise ValueError("order_id must be a positive integer")
+
+        last_error: BinanceAPIError | None = None
+
+        for attempt in range(1, _ORDER_LOOKUP_ATTEMPTS + 1):
+            try:
+                response = self._request(
+                    "GET",
+                    path,
+                    params={
+                        "symbol": symbol,
+                        "orderId": order_id,
+                    },
+                    signed=True,
+                )
+            except BinanceAPIError as exc:
+                if exc.code != -2013:
+                    raise
+
+                last_error = exc
+
+                logger.warning(
+                    "Order lookup returned -2013 "
+                    "base_url=%s path=%s symbol=%s order_id=%s attempt=%s/%s",
+                    self.base_url,
+                    path,
+                    symbol,
+                    order_id,
+                    attempt,
+                    _ORDER_LOOKUP_ATTEMPTS,
+                )
+
+                if attempt < _ORDER_LOOKUP_ATTEMPTS:
+                    time.sleep(_ORDER_LOOKUP_RETRY_SECONDS)
+                continue
+
+            if not isinstance(response, dict):
+                raise OrderLookupUncertain(
+                    symbol=symbol,
+                    order_id=order_id,
+                    attempts=attempt,
+                    details="query returned a non-object response",
+                )
+
+            if response.get("symbol") != symbol or str(response.get("orderId")) != str(
+                order_id
+            ):
+                raise OrderLookupUncertain(
+                    symbol=symbol,
+                    order_id=order_id,
+                    attempts=attempt,
+                    details=(
+                        "query response did not match the requested symbol/order ID; "
+                        f"response_symbol={response.get('symbol')} "
+                        f"response_order_id={response.get('orderId')}"
+                    ),
+                )
+
+            return response
+
+        raise OrderLookupUncertain(
+            symbol=symbol,
+            order_id=order_id,
+            attempts=_ORDER_LOOKUP_ATTEMPTS,
+            details=str(last_error),
+        ) from last_error
+
 
 class BinanceSpotAdapter(BinanceRestAdapter):
     @property
@@ -549,12 +632,7 @@ class BinanceSpotAdapter(BinanceRestAdapter):
         return self._request("POST", "/api/v3/order", params=params, signed=True)
 
     def get_order(self, symbol: str, order_id: int) -> dict:
-        return self._request(
-            "GET",
-            "/api/v3/order",
-            params={"symbol": symbol, "orderId": int(order_id)},
-            signed=True,
-        )
+        return self._query_order("/api/v3/order", symbol, order_id)
 
     def cancel_order(self, symbol: str, order_id: int) -> dict:
         return self._request(
@@ -725,12 +803,7 @@ class BinanceUsdmFuturesAdapter(BinanceRestAdapter):
         return self._request("POST", "/fapi/v1/order", params=params, signed=True)
 
     def get_order(self, symbol: str, order_id: int) -> dict:
-        return self._request(
-            "GET",
-            "/fapi/v1/order",
-            params={"symbol": symbol, "orderId": int(order_id)},
-            signed=True,
-        )
+        return self._query_order("/fapi/v1/order", symbol, order_id)
 
     def cancel_order(self, symbol: str, order_id: int) -> dict:
         return self._request(

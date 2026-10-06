@@ -7,7 +7,10 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..exchange.errors import RecoverableExchangeError
+from ..exchange.errors import (
+    OrderSubmissionUncertain,
+    RecoverableExchangeError,
+)
 from ..models import Mode
 from ..utils import seconds_until_next_interval_boundary, utc_now_iso
 from .orchestrator import TradeOrchestrator
@@ -17,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 _SESSION_TICK_GRACE_SECONDS = 2.0
 _THREAD_JOIN_TIMEOUT_SECONDS = 20.0
-_MAX_CONSECUTIVE_FAILED_TICKS = 3
+_RECOVERY_POLL_SECONDS = 5.0
 
 
 @dataclass
@@ -36,8 +39,7 @@ class ActiveSessionHandle:
 
     def summary(self) -> dict[str, Any]:
         position = self.orchestrator.position
-
-        state = dict(self.metadata.get("state", {}))
+        state = dict(self.orchestrator.session.get_state())
         state["position"] = position.to_dict() if position else None
 
         if self.last_tick is not None:
@@ -92,17 +94,23 @@ class ActiveTradingSessionManager:
                 orchestrator.config.exchange_req_max_retries
             )
 
+            is_suspended = bool(metadata["state"].get("trading_suspended", False))
+
             handle = ActiveSessionHandle(
                 mode=mode,
                 orchestrator=orchestrator,
                 stop_event=threading.Event(),
                 started_at=utc_now_iso(),
+                status="paused" if is_suspended else "running",
+                last_error=(
+                    metadata["state"].get("suspension_reason") if is_suspended else None
+                ),
                 metadata=metadata,
             )
             handle.thread = threading.Thread(
                 target=self._run_session,
                 args=(handle,),
-                name=(f"trading-session-{mode.value}-{metadata['session_id']}"),
+                name=f"trading-session-{mode.value}-{metadata['session_id']}",
                 daemon=True,
             )
 
@@ -115,6 +123,7 @@ class ActiveTradingSessionManager:
                     "symbol": metadata["symbol"],
                     "interval": metadata["interval"],
                     "market_type": metadata["market_type"],
+                    "status": handle.status,
                 }
             )
 
@@ -140,6 +149,11 @@ class ActiveTradingSessionManager:
             }
 
     def cancel(self) -> tuple[int, dict]:
+        """
+        Explicitly request order cancellation and position closure.
+
+        This operation is deliberately separate from failure handling.
+        """
         with self._cancel_lock:
             with self._lock:
                 handle = self._active
@@ -178,7 +192,10 @@ class ActiveTradingSessionManager:
                 cancel_result = handle.orchestrator.cancel_active_trades(
                     reason="session_cancelled"
                 )
-            except RecoverableExchangeError as exc:
+            except (
+                RecoverableExchangeError,
+                OrderSubmissionUncertain,
+            ) as exc:
                 handle.last_error = str(exc)
                 self._show_dashboard(handle)
 
@@ -240,9 +257,7 @@ class ActiveTradingSessionManager:
 
         try:
             while not handle.stop_event.is_set():
-                # Capture the next scheduled tick BEFORE execution blocks.
-                # If execution crosses it, poll again immediately instead of
-                # waiting for another boundary and skipping the latest candle.
+                # Capture the boundary before execution blocks.
                 next_tick_at = time.monotonic() + (
                     seconds_until_next_interval_boundary(handle.orchestrator.interval)
                     + _SESSION_TICK_GRACE_SECONDS
@@ -250,14 +265,21 @@ class ActiveTradingSessionManager:
 
                 self._poll_once(handle)
 
-                if handle.stop_event.wait(
-                    timeout=max(next_tick_at - time.monotonic(), 0.0)
-                ):
+                if handle.status in {"paused", "retrying"}:
+                    wait_seconds = _RECOVERY_POLL_SECONDS
+                else:
+                    wait_seconds = max(
+                        next_tick_at - time.monotonic(),
+                        0.0,
+                    )
+
+                if handle.stop_event.wait(timeout=wait_seconds):
                     break
 
             if handle.status != "failed":
                 handle.status = "stopping"
                 handle.end_reason = "stopped"
+
         except Exception as exc:
             handle.status = "failed"
             handle.end_reason = "failed"
@@ -267,7 +289,9 @@ class ActiveTradingSessionManager:
                 "Trading session stopped after failure session_id=%s",
                 handle.metadata["session_id"],
             )
+
         finally:
+            # Failure cleanup must never cancel orders or close positions.
             try:
                 handle.orchestrator.session.append_event(
                     {
@@ -276,7 +300,7 @@ class ActiveTradingSessionManager:
                         "session_id": handle.metadata["session_id"],
                         "reason": handle.end_reason,
                         "last_error": handle.last_error,
-                        "consecutive_failed_ticks": handle.consecutive_failed_ticks,
+                        "consecutive_failed_ticks": (handle.consecutive_failed_ticks),
                     }
                 )
             except Exception:
@@ -286,45 +310,92 @@ class ActiveTradingSessionManager:
 
             logger.info(
                 "Trading loop stopped: reason=%s. "
-                "Session remains reserved until cancellation completes.",
+                "No failure-triggered position closure was requested. "
+                "Session remains reserved.",
                 handle.end_reason,
             )
 
     def _poll_once(self, handle: ActiveSessionHandle) -> None:
         try:
-            tick = handle.orchestrator.poll_once()
+            if handle.status == "paused":
+                tick = handle.orchestrator.observe_only()
+            else:
+                tick = handle.orchestrator.poll_once()
+
+        except OrderSubmissionUncertain as exc:
+            # Preserve the block even if cancellation was requested concurrently.
+            handle.orchestrator.suspend_trading(
+                str(exc),
+                order_id=getattr(exc, "order_id", None),
+            )
+            handle.last_error = str(exc)
+
+            if not handle.stop_event.is_set():
+                handle.status = "paused"
+
+            handle.orchestrator.session.append_event(
+                {
+                    "ts": utc_now_iso(),
+                    "type": "session_trading_paused",
+                    "session_id": handle.metadata["session_id"],
+                    "reason": "execution_uncertain",
+                    "error": str(exc),
+                    "order_id": getattr(exc, "order_id", None),
+                }
+            )
+
+            logger.error(
+                "Trading paused; monitoring continues without new orders "
+                "session_id=%s error=%s",
+                handle.metadata["session_id"],
+                exc,
+            )
+            self._show_dashboard(handle)
+            return
+
         except RecoverableExchangeError as exc:
             if handle.stop_event.is_set():
                 return
 
             handle.consecutive_failed_ticks += 1
             handle.last_error = str(exc)
-            self._show_dashboard(handle)
+
+            # Connectivity recovery must not remove an execution-uncertainty block.
+            if handle.status != "paused":
+                handle.status = "retrying"
 
             logger.warning(
-                "Exchange unavailable: failed tick %s/%s; "
-                "next attempt is on the next candle",
+                "Exchange operation failed; retrying in %.1fs "
+                "session_id=%s consecutive_failures=%s error=%s",
+                _RECOVERY_POLL_SECONDS,
+                handle.metadata["session_id"],
                 handle.consecutive_failed_ticks,
-                _MAX_CONSECUTIVE_FAILED_TICKS,
+                exc,
             )
-
-            if handle.consecutive_failed_ticks >= _MAX_CONSECUTIVE_FAILED_TICKS:
-                raise RuntimeError(
-                    "Recoverable exchange error persisted through "
-                    "the second subsequent candle"
-                ) from exc
-
+            self._show_dashboard(handle)
             return
 
         if handle.consecutive_failed_ticks:
             logger.info(
-                "Exchange connection recovered after %s failed ticks",
+                "Exchange connection recovered after %s failed polls",
                 handle.consecutive_failed_ticks,
             )
 
         handle.consecutive_failed_ticks = 0
-        handle.last_error = None
         handle.last_tick = tick
+
+        if not handle.stop_event.is_set():
+            if handle.status == "paused" or tick["status"] == "paused":
+                handle.status = "paused"
+
+                # Successful observation is not successful reconciliation.
+                if handle.last_error is None:
+                    handle.last_error = handle.orchestrator.session.get_state().get(
+                        "suspension_reason"
+                    )
+            else:
+                handle.status = "running"
+                handle.last_error = None
 
         self._show_dashboard(handle)
 
@@ -335,35 +406,36 @@ class ActiveTradingSessionManager:
         start: bool = False,
         finish: bool = False,
     ) -> None:
-        orchestrator = handle.orchestrator
-        position = orchestrator.position
-
-        snapshot = {
-            "session": handle.summary(),
-            "tick": handle.last_tick or {},
-            "position": position.to_dict() if position else None,
-            "quote_asset": orchestrator.rules.quote_asset,
-            "stop_loss_pct": getattr(
-                orchestrator.strategy,
-                "stop_loss_pct",
-                None,
-            ),
-            "take_profit_pct": getattr(
-                orchestrator.strategy,
-                "take_profit_pct",
-                None,
-            ),
-        }
-
         try:
+            orchestrator = handle.orchestrator
+            position = orchestrator.position
+
+            snapshot = {
+                "session": handle.summary(),
+                "tick": handle.last_tick or {},
+                "position": position.to_dict() if position else None,
+                "quote_asset": orchestrator.rules.quote_asset,
+                "stop_loss_pct": getattr(
+                    orchestrator.strategy,
+                    "stop_loss_pct",
+                    None,
+                ),
+                "take_profit_pct": getattr(
+                    orchestrator.strategy,
+                    "take_profit_pct",
+                    None,
+                ),
+            }
+
             if start:
                 self._dashboard.start(snapshot)
             elif finish:
                 self._dashboard.stop(snapshot)
             else:
                 self._dashboard.update(snapshot)
+
         except Exception:
-            # Trading must not depend on terminal rendering succeeding.
+            # Trading must not depend on dashboard construction/rendering.
             logger.warning(
                 "Could not update terminal dashboard",
                 exc_info=True,

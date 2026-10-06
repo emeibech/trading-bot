@@ -86,6 +86,14 @@ class TradeOrchestrator:
         )
 
         state = self.session.get_state()
+
+        self._trading_suspended = self.mode == Mode.LIVE and bool(
+            state.get("trading_suspended", False)
+        )
+
+        if self.mode == Mode.LIVE:
+            self._active_limit_order = state.get("active_limit_order")
+
         self.position = Position.from_dict(state.get("position"))
 
         self.paper = None
@@ -120,6 +128,74 @@ class TradeOrchestrator:
                 )
 
             self._sync_live_state_from_exchange(reason="session_start")
+
+    def _set_active_limit_order(
+        self,
+        order: dict[str, Any] | None,
+    ) -> None:
+        """
+        Keep acknowledged pending-order identity outside the event history.
+
+        Assign memory first: a persistence failure must not make the current
+        process forget an order that may already be live.
+        """
+        self._active_limit_order = order
+        self.session.update_state(active_limit_order=order)
+
+    def suspend_trading(
+        self,
+        reason: str,
+        *,
+        order_id: int | None = None,
+    ) -> None:
+        """
+        Block strategy submissions without canceling orders or closing positions.
+
+        Suspension is intentionally sticky. Observing a flat position does not
+        prove that an unresolved order can no longer execute.
+        """
+        with self._lock:
+            self._trading_suspended = True
+
+            if order_id is None and self._active_limit_order is not None:
+                order_id = self._active_limit_order.get("order_id")
+
+            self.session.update_state(
+                trading_suspended=True,
+                suspension_reason=reason,
+                active_limit_order=self._active_limit_order,
+                unresolved_order={
+                    "symbol": self.symbol,
+                    "order_id": order_id,
+                    "active_limit_order": self._active_limit_order,
+                    "reason": reason,
+                    "observed_at": utc_now_iso(),
+                },
+            )
+
+    def observe_only(self) -> dict[str, Any]:
+        """Refresh live position/balance without evaluating or executing a strategy."""
+        with self._lock:
+            if self._stop_requested.is_set():
+                return self._tick_result(
+                    status="stopping",
+                    row=None,
+                    decision=None,
+                    balance=None,
+                )
+
+            if self.mode == Mode.LIVE:
+                self._sync_live_state_from_exchange(
+                    reason="suspended_observation",
+                    emit_event=False,
+                )
+
+            return self._tick_result(
+                status="paused" if self._trading_suspended else "observing",
+                row=None,
+                decision=None,
+                balance=self.session.get_state().get("balance_quote"),
+            )
 
     def _prepare_live_reduce_only_exit_locked(self, reason: str) -> None:
         if self.mode != Mode.LIVE:
@@ -176,6 +252,9 @@ class TradeOrchestrator:
                     decision=None,
                     balance=None,
                 )
+
+            if self._trading_suspended:
+                return self.observe_only()
 
             if self.mode == Mode.LIVE and self._active_limit_order is not None:
                 self._cancel_active_limit_order_locked(reason="reconcile_previous_tick")
@@ -1036,13 +1115,30 @@ class TradeOrchestrator:
                 )
 
             order_id = int(placement["orderId"])
-            self._active_limit_order = {
-                "order_id": order_id,
-                "side": side,
-                "quantity": remaining_qty,
-                "reduce_only": reduce_only,
-                "price": limit_price,
-            }
+            self._set_active_limit_order(
+                {
+                    "order_id": order_id,
+                    "side": side,
+                    "quantity": remaining_qty,
+                    "reduce_only": reduce_only,
+                    "price": limit_price,
+                    "placement": placement,
+                }
+            )
+
+            self.session.append_event(
+                {
+                    "ts": utc_now_iso(),
+                    "type": "limit_order_submitted",
+                    "symbol": self.symbol,
+                    "order_id": order_id,
+                    "side": side,
+                    "quantity": remaining_qty,
+                    "reduce_only": reduce_only,
+                    "price": limit_price,
+                    "placement": placement,
+                }
+            )
 
             # Keep tracking until terminal state and execution are both confirmed.
             # Any exception below leaves this order available for reconciliation.
@@ -1082,7 +1178,7 @@ class TradeOrchestrator:
             )
             account_execution(execution)
             limit_responses.append(execution["exchange_response"])
-            self._active_limit_order = None
+            self._set_active_limit_order(None)
 
             # Terminal unfilled orders can arrive immediately (e.g. GTX expiry).
             # Avoid spinning through replacements faster than the intended cadence.
@@ -1341,7 +1437,10 @@ class TradeOrchestrator:
         order = dict(self._active_limit_order)
         order_id = int(order["order_id"])
 
-        final_state, cancel_response = self._settle_limit_order_locked(order_id)
+        final_state, cancel_response = self._settle_limit_order_locked(
+            order_id,
+            known_state=order.get("placement"),
+        )
 
         execution = self._single_order_execution(
             policy="pending_limit_order_reconciled",
@@ -1349,8 +1448,6 @@ class TradeOrchestrator:
             response=final_state,
             fallback_price=float(order["price"]),
         )
-
-        self._active_limit_order = None
 
         self._sync_live_state_from_exchange(reason=f"{reason}_position_sync")
 
@@ -1370,6 +1467,7 @@ class TradeOrchestrator:
         }
 
         self.session.append_event(event)
+        self._set_active_limit_order(None)
 
         return event
 
