@@ -26,6 +26,7 @@ from ..models import (
     StrategyAction,
     StrategyDecision,
 )
+from ..storage.candle_cache import CandleHistoryUnavailable, ClosedCandleCache
 from ..storage.session_store import SessionStore
 from ..strategies.base import Strategy
 from ..utils import interval_to_ms, normalize_interval, now_ms, utc_now_iso
@@ -259,13 +260,62 @@ class TradeOrchestrator:
             if self.mode == Mode.LIVE and self._active_limit_order is not None:
                 self._cancel_active_limit_order_locked(reason="reconcile_previous_tick")
 
-            lookback = lookback_bars or self.strategy.lookback_bars(self.interval)
+            required_lookback = self.strategy.lookback_bars(self.interval)
+            lookback = required_lookback if lookback_bars is None else lookback_bars
 
-            candles = self.adapter.get_recent_closed_klines(
-                self.symbol,
-                self.interval,
-                lookback=lookback,
-            )
+            if (
+                isinstance(lookback, bool)
+                or not isinstance(lookback, int)
+                or lookback < required_lookback
+            ):
+                raise ValueError(
+                    f"lookback_bars must be an integer >= {required_lookback} "
+                    f"for strategy {self.strategy.name}"
+                )
+
+            history = getattr(self, "_closed_candle_cache", None)
+            if history is None:
+                history = ClosedCandleCache(
+                    self.session.session_file().with_suffix(".candles.sqlite3"),
+                    symbol=self.symbol,
+                    interval=self.interval,
+                    market_type=self.market_type.value,
+                    exchange_url=self.adapter.base_url,
+                )
+                self._closed_candle_cache = history
+
+            try:
+                candles = history.recent_closed(
+                    self.adapter,
+                    lookback=lookback,
+                )
+            except CandleHistoryUnavailable as exc:
+                error = str(exc)
+
+                # Avoid appending the same waiting event on every duplicate poll.
+                if getattr(self, "_last_history_error", None) != error:
+                    self.session.append_event(
+                        {
+                            "ts": utc_now_iso(),
+                            "type": "candle_history_unavailable",
+                            "symbol": self.symbol,
+                            "interval": self.interval,
+                            "error": error,
+                        }
+                    )
+                    self._last_history_error = error
+
+                state = self.session.get_state()
+                result = self._tick_result(
+                    status="waiting_for_history",
+                    row=None,
+                    decision=None,
+                    balance=state.get("balance_quote"),
+                )
+                result["error"] = error
+                return result
+
+            self._last_history_error = None
 
             if candles.empty:
                 return self._tick_result(
@@ -275,7 +325,19 @@ class TradeOrchestrator:
                     balance=None,
                 )
 
-            prepared = self.strategy.prepare(candles)
+            # Strategy configuration is fixed for this orchestrator's lifetime.
+            # Reuse preparation on duplicate polls of the same closed window.
+            prepared_key = (
+                id(self.strategy),
+                int(candles.iloc[0]["open_time"]),
+                int(candles.iloc[-1]["open_time"]),
+                len(candles),
+            )
+            if getattr(self, "_prepared_history_key", None) != prepared_key:
+                self._prepared_history = self.strategy.prepare(candles)
+                self._prepared_history_key = prepared_key
+
+            prepared = self._prepared_history
             idx = len(prepared) - 1
             row = prepared.iloc[idx]
 
@@ -293,8 +355,9 @@ class TradeOrchestrator:
 
             last_open_time = int(row["open_time"])
             state = self.session.get_state()
+            last_processed = state.get("last_processed_open_time")
 
-            if state.get("last_processed_open_time") == last_open_time:
+            if last_processed is not None and int(last_processed) >= last_open_time:
                 balance = self._current_balance(float(row["close"]))
 
                 return self._tick_result(
@@ -313,6 +376,12 @@ class TradeOrchestrator:
                 last_processed_open_time=last_open_time,
                 balance_quote=balance,
                 position=self.position.to_dict() if self.position else None,
+                candle_history={
+                    "file": str(history.path),
+                    "last_ingested_open_time": int(candles.iloc[-1]["open_time"]),
+                    "retained_bars": len(candles),
+                    "requested_bars": lookback,
+                },
             )
 
             self.session.append_event(
@@ -331,7 +400,7 @@ class TradeOrchestrator:
                     "buy_level": decision.buy_level,
                     "sell_level": decision.sell_level,
                     "signal": decision.signal.value,
-                    "position": (self.position.to_dict() if self.position else None),
+                    "position": self.position.to_dict() if self.position else None,
                     "balance_quote": balance,
                 }
             )

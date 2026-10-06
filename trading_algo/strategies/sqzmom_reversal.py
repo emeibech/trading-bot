@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import ceil, isfinite
 
 import numpy as np
 import pandas as pd
@@ -13,33 +14,105 @@ from ..models import (
     StrategyAction,
     StrategyDecision,
 )
-from ..utils import rolling_linreg_last, safe_float, true_range
+from ..utils import interval_to_ms, rolling_linreg_last, safe_float, true_range
 from .base import Strategy
+
+_DAY_MS = 86_400_000
+_VOLUME_MODES = frozenset({"off", "filter", "reverse"})
 
 
 @dataclass
 class SqzMomReversalStrategy(Strategy):
+    """
+    Squeeze-momentum reversal with a configurable volume policy.
+
+    volume_mode:
+        off     Original momentum decisions, without volume restrictions.
+        filter  Below/equal threshold: allow momentum exits, block entries.
+        reverse Below/equal threshold: invert the momentum target direction.
+
+    The baseline is average volume per execution candle over the preceding
+    volume_window_days, excluding the current candle. A complete historical
+    window is required before either volume-aware mode can enter.
+
+    Unknown volume history never triggers inversion. It blocks new entries
+    while retaining the original direction for momentum-driven exits.
+
+    Volume transitions alone do not generate orders. SL/TP behavior and the
+    original same-candle protective-exit/re-entry behavior are retained.
+    """
+
     length: int = 20
     mult: float = 2.0
     length_kc: int = 20
     mult_kc: float = 1.5
     use_true_range: bool = True
-    stop_loss_pct: float = 0.02
+    stop_loss_pct: float = 0.036
     take_profit_pct: float = 0.0
-    retrace_frac: float = 0.13
+    retrace_frac: float = 0.17
+
+    volume_mode: str = "reverse"
+    volume_window_days: int = 30
+    volume_multiplier: float = 0.45
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.volume_mode, str):
+            raise TypeError("volume_mode must be a string")
+
+        self.volume_mode = self.volume_mode.strip().lower()
+        if self.volume_mode not in _VOLUME_MODES:
+            raise ValueError("volume_mode must be off, filter, or reverse")
+
+        if (
+            isinstance(self.volume_window_days, bool)
+            or not isinstance(self.volume_window_days, int)
+            or self.volume_window_days < 1
+        ):
+            raise ValueError("volume_window_days must be a positive integer")
+
+        if (
+            isinstance(self.volume_multiplier, bool)
+            or not isinstance(self.volume_multiplier, (int, float))
+            or not isfinite(self.volume_multiplier)
+            or self.volume_multiplier < 0
+        ):
+            raise ValueError("volume_multiplier must be a finite non-negative number")
+
+        self.volume_multiplier = float(self.volume_multiplier)
 
     @property
     def name(self) -> str:
         return "sqzmom_reversal"
 
     def warmup_bars(self) -> int:
+        # Momentum warmup is unchanged. Volume readiness is evaluated per row.
         return max(self.length, self.length_kc) * 3
+
+    def lookback_bars(self, interval: str) -> int:
+        momentum_history = max(self.warmup_bars() + 20, 200)
+        if self.volume_mode == "off":
+            return momentum_history
+
+        step_ms = interval_to_ms(interval)
+        window_ms = self.volume_window_days * _DAY_MS
+
+        if step_ms <= 0 or step_ms > window_ms:
+            raise ValueError(
+                "volume_window_days must span at least one execution candle"
+            )
+
+        # Include the current candle plus enough preceding history to cover the
+        # entire window, including intervals that do not divide it exactly.
+        volume_history = ceil(window_ms / step_ms) + 1
+        return max(momentum_history, volume_history)
 
     def prepare(self, candles: pd.DataFrame) -> pd.DataFrame:
         df = candles.copy()
         source = df["close"]
 
         basis = source.rolling(self.length).mean()
+
+        # Retained from the existing implementation: BB uses mult_kc, not mult.
         dev = source.rolling(self.length).std(ddof=0) * self.mult_kc
         upper_bb = basis + dev
         lower_bb = basis - dev
@@ -78,25 +151,25 @@ class SqzMomReversalStrategy(Strategy):
         pos_to_neg_np = pos_to_neg.to_numpy()
         neg_to_pos_np = neg_to_pos.to_numpy()
 
-        for i, v in enumerate(val_np):
-            if np.isnan(v):
+        for i, value in enumerate(val_np):
+            if np.isnan(value):
                 current_neg_low = np.nan
                 current_pos_high = np.nan
                 continue
 
-            if v < 0:
+            if value < 0:
                 current_neg_low = (
-                    v
+                    value
                     if pos_to_neg_np[i] or np.isnan(current_neg_low)
-                    else min(current_neg_low, v)
+                    else min(current_neg_low, value)
                 )
                 neg_low_arr[i] = current_neg_low
                 current_pos_high = np.nan
-            elif v > 0:
+            elif value > 0:
                 current_pos_high = (
-                    v
+                    value
                     if neg_to_pos_np[i] or np.isnan(current_pos_high)
-                    else max(current_pos_high, v)
+                    else max(current_pos_high, value)
                 )
                 pos_high_arr[i] = current_pos_high
                 current_neg_low = np.nan
@@ -117,7 +190,6 @@ class SqzMomReversalStrategy(Strategy):
             & (val >= buy_level)
             & (val.shift(1) < buy_level.shift(1))
         )
-
         sell_signal = (
             (val > 0)
             & sell_level.notna()
@@ -142,185 +214,221 @@ class SqzMomReversalStrategy(Strategy):
         df["buy_signal"] = buy_signal
         df["sell_signal"] = sell_signal
 
+        self._prepare_volume(df)
         return df
 
+    def _prepare_volume(self, df: pd.DataFrame) -> None:
+        df["volume_average"] = np.nan
+        df["volume_threshold"] = np.nan
+        df["volume_ready"] = False
+        df["high_volume"] = False
+
+        # Original mode does not require a volume column or historical baseline.
+        if self.volume_mode == "off" or df.empty:
+            return
+
+        required = {"open_time", "close_time", "volume"}
+        missing = required - set(df.columns)
+        if missing:
+            raise ValueError(
+                f"missing volume-policy columns: {', '.join(sorted(missing))}"
+            )
+
+        for column in ("open_time", "close_time"):
+            values = df[column].to_numpy(dtype=float)
+            if (
+                not np.isfinite(values).all()
+                or not np.equal(values, np.floor(values)).all()
+            ):
+                raise ValueError(f"{column} must contain integer epoch milliseconds")
+
+        volume = df["volume"].to_numpy(dtype=float)
+        if not np.isfinite(volume).all() or (volume < 0).any():
+            raise ValueError("volume must contain finite non-negative values")
+
+        open_times = df["open_time"].to_numpy(dtype=np.int64)
+        close_times = df["close_time"].to_numpy(dtype=np.int64)
+        durations = close_times - open_times + 1
+        step_ms = int(durations[0])
+        window_ms = self.volume_window_days * _DAY_MS
+
+        if step_ms <= 0 or not np.equal(durations, step_ms).all():
+            raise ValueError("candles must have a uniform positive duration")
+        if step_ms > window_ms:
+            raise ValueError(
+                "volume_window_days must span at least one execution candle"
+            )
+        if len(df) > 1 and not np.equal(np.diff(open_times), step_ms).all():
+            raise ValueError(
+                "volume history must be chronological, unique, and contiguous"
+            )
+
+        historical_volume = pd.Series(
+            volume,
+            index=pd.to_datetime(open_times, unit="ms", utc=True),
+        )
+        average = historical_volume.rolling(
+            pd.Timedelta(milliseconds=window_ms),
+            closed="left",
+            min_periods=max(1, window_ms // step_ms),
+        ).mean()
+
+        complete_history = open_times - open_times[0] >= window_ms
+        average_values = average.to_numpy()
+        threshold_values = average_values * self.volume_multiplier
+
+        ready = (
+            complete_history
+            & np.isfinite(average_values)
+            & np.isfinite(threshold_values)
+        )
+
+        df["volume_average"] = np.where(ready, average_values, np.nan)
+        df["volume_threshold"] = np.where(ready, threshold_values, np.nan)
+        df["volume_ready"] = ready
+        df["high_volume"] = ready & (volume > threshold_values)
+
     def decide(
-        self, prepared: pd.DataFrame, idx: int, position: Position | None
+        self,
+        prepared: pd.DataFrame,
+        idx: int,
+        position: Position | None,
     ) -> StrategyDecision:
         row = prepared.iloc[idx]
         momentum = safe_float(row["momentum"])
         buy_level = safe_float(row["buy_level"])
         sell_level = safe_float(row["sell_level"])
-        ts = int(row["close_time"])
+        timestamp = int(row["close_time"])
         close_price = float(row["close"])
 
-        if momentum is None:
-            return StrategyDecision(
-                signal=Signal.HOLD,
-                actions=[],
-                momentum=None,
-                buy_level=buy_level,
-                sell_level=sell_level,
-            )
-
-        actions: list[StrategyAction] = []
-        temp_position = position
-
-        if temp_position is not None:
-            if temp_position.side == PositionSide.LONG:
-                stop_price = (
-                    temp_position.entry_price * (1.0 - self.stop_loss_pct)
-                    if self.stop_loss_pct > 0
-                    else None
-                )
-                take_price = (
-                    temp_position.entry_price * (1.0 + self.take_profit_pct)
-                    if self.take_profit_pct > 0
-                    else None
-                )
-
-                if stop_price is not None and close_price <= stop_price:
-                    actions.append(
-                        StrategyAction(
-                            kind=ActionKind.EXIT_LONG,
-                            reason="stop_loss",
-                            signal=Signal.HOLD,
-                            timestamp=ts,
-                            close_price=close_price,
-                            momentum=momentum,
-                            buy_level=buy_level,
-                            sell_level=sell_level,
-                        )
-                    )
-                    temp_position = None
-                elif take_price is not None and close_price >= take_price:
-                    actions.append(
-                        StrategyAction(
-                            kind=ActionKind.EXIT_LONG,
-                            reason="take_profit",
-                            signal=Signal.HOLD,
-                            timestamp=ts,
-                            close_price=close_price,
-                            momentum=momentum,
-                            buy_level=buy_level,
-                            sell_level=sell_level,
-                        )
-                    )
-                    temp_position = None
-
-            elif temp_position.side == PositionSide.SHORT:
-                stop_price = (
-                    temp_position.entry_price * (1.0 + self.stop_loss_pct)
-                    if self.stop_loss_pct > 0
-                    else None
-                )
-                take_price = (
-                    temp_position.entry_price * (1.0 - self.take_profit_pct)
-                    if self.take_profit_pct > 0
-                    else None
-                )
-
-                if stop_price is not None and close_price >= stop_price:
-                    actions.append(
-                        StrategyAction(
-                            kind=ActionKind.EXIT_SHORT,
-                            reason="stop_loss",
-                            signal=Signal.HOLD,
-                            timestamp=ts,
-                            close_price=close_price,
-                            momentum=momentum,
-                            buy_level=buy_level,
-                            sell_level=sell_level,
-                        )
-                    )
-                    temp_position = None
-                elif take_price is not None and close_price <= take_price:
-                    actions.append(
-                        StrategyAction(
-                            kind=ActionKind.EXIT_SHORT,
-                            reason="take_profit",
-                            signal=Signal.HOLD,
-                            timestamp=ts,
-                            close_price=close_price,
-                            momentum=momentum,
-                            buy_level=buy_level,
-                            sell_level=sell_level,
-                        )
-                    )
-                    temp_position = None
-
-        buy_signal = bool(row["buy_signal"])
-        sell_signal = bool(row["sell_signal"])
-        signal = Signal.HOLD
-
-        if buy_signal:
-            signal = Signal.BUY
-
-            if temp_position is not None and temp_position.side == PositionSide.SHORT:
-                actions.append(
-                    StrategyAction(
-                        kind=ActionKind.EXIT_SHORT,
-                        reason="reverse_to_long",
-                        signal=Signal.BUY,
-                        timestamp=ts,
-                        close_price=close_price,
-                        momentum=momentum,
-                        buy_level=buy_level,
-                        sell_level=sell_level,
-                    )
-                )
-                temp_position = None
-
-            if temp_position is None:
-                actions.append(
-                    StrategyAction(
-                        kind=ActionKind.ENTER_LONG,
-                        reason="buy_signal",
-                        signal=Signal.BUY,
-                        timestamp=ts,
-                        close_price=close_price,
-                        momentum=momentum,
-                        buy_level=buy_level,
-                        sell_level=sell_level,
-                    )
-                )
-
-        elif sell_signal:
-            signal = Signal.SELL
-
-            if temp_position is not None and temp_position.side == PositionSide.LONG:
-                actions.append(
-                    StrategyAction(
-                        kind=ActionKind.EXIT_LONG,
-                        reason="reverse_to_short",
-                        signal=Signal.SELL,
-                        timestamp=ts,
-                        close_price=close_price,
-                        momentum=momentum,
-                        buy_level=buy_level,
-                        sell_level=sell_level,
-                    )
-                )
-                temp_position = None
-
-            if temp_position is None:
-                actions.append(
-                    StrategyAction(
-                        kind=ActionKind.ENTER_SHORT,
-                        reason="sell_signal",
-                        signal=Signal.SELL,
-                        timestamp=ts,
-                        close_price=close_price,
-                        momentum=momentum,
-                        buy_level=buy_level,
-                        sell_level=sell_level,
-                    )
-                )
-
-        return StrategyDecision(
-            signal=signal,
-            actions=actions,
+        decision = StrategyDecision(
+            signal=Signal.HOLD,
+            actions=[],
             momentum=momentum,
             buy_level=buy_level,
             sell_level=sell_level,
         )
+
+        # Retain the original behavior when momentum is unavailable.
+        if momentum is None:
+            return decision
+
+        def action(kind: ActionKind, reason: str, signal: Signal) -> StrategyAction:
+            return StrategyAction(
+                kind=kind,
+                reason=reason,
+                signal=signal,
+                timestamp=timestamp,
+                close_price=close_price,
+                momentum=momentum,
+                buy_level=buy_level,
+                sell_level=sell_level,
+            )
+
+        remaining_side = position.side if position is not None else None
+
+        if position is not None:
+            is_long = position.side == PositionSide.LONG
+            stop_price = (
+                position.entry_price
+                * (1.0 - self.stop_loss_pct if is_long else 1.0 + self.stop_loss_pct)
+                if self.stop_loss_pct > 0
+                else None
+            )
+            take_price = (
+                position.entry_price
+                * (
+                    1.0 + self.take_profit_pct
+                    if is_long
+                    else 1.0 - self.take_profit_pct
+                )
+                if self.take_profit_pct > 0
+                else None
+            )
+
+            stop_hit = stop_price is not None and (
+                close_price <= stop_price if is_long else close_price >= stop_price
+            )
+            take_hit = take_price is not None and (
+                close_price >= take_price if is_long else close_price <= take_price
+            )
+
+            exit_reason = (
+                "stop_loss" if stop_hit else "take_profit" if take_hit else None
+            )
+            if exit_reason is not None:
+                exit_kind = ActionKind.EXIT_LONG if is_long else ActionKind.EXIT_SHORT
+                decision.actions.append(action(exit_kind, exit_reason, Signal.HOLD))
+                remaining_side = None
+
+        raw_signal = (
+            Signal.BUY
+            if bool(row["buy_signal"])
+            else Signal.SELL
+            if bool(row["sell_signal"])
+            else Signal.HOLD
+        )
+        if raw_signal == Signal.HOLD:
+            return decision
+
+        volume_ready = False
+        high_volume = False
+        allow_entries = True
+        invert_signal = False
+
+        if self.volume_mode != "off":
+            volume_ready = bool(row["volume_ready"])
+            high_volume = bool(row["high_volume"])
+
+            allow_entries = volume_ready and (
+                high_volume or self.volume_mode == "reverse"
+            )
+            invert_signal = (
+                volume_ready and not high_volume and self.volume_mode == "reverse"
+            )
+
+        signal = raw_signal
+        if invert_signal:
+            signal = Signal.SELL if raw_signal == Signal.BUY else Signal.BUY
+        decision.signal = signal
+
+        target_side = PositionSide.LONG if signal == Signal.BUY else PositionSide.SHORT
+        target_name = target_side.value
+
+        if remaining_side is not None and remaining_side != target_side:
+            exit_kind = (
+                ActionKind.EXIT_LONG
+                if remaining_side == PositionSide.LONG
+                else ActionKind.EXIT_SHORT
+            )
+
+            if not allow_entries:
+                exit_reason = (
+                    "low_volume_momentum_exit"
+                    if volume_ready
+                    else "volume_history_unavailable_momentum_exit"
+                )
+            elif invert_signal:
+                exit_reason = f"low_volume_reverse_to_{target_name}"
+            else:
+                exit_reason = f"reverse_to_{target_name}"
+
+            decision.actions.append(action(exit_kind, exit_reason, signal))
+            remaining_side = None
+
+        if remaining_side is None and allow_entries:
+            entry_kind = (
+                ActionKind.ENTER_LONG
+                if target_side == PositionSide.LONG
+                else ActionKind.ENTER_SHORT
+            )
+            entry_reason = (
+                f"low_volume_reversed_to_{target_name}"
+                if invert_signal
+                else "buy_signal"
+                if signal == Signal.BUY
+                else "sell_signal"
+            )
+            decision.actions.append(action(entry_kind, entry_reason, signal))
+
+        return decision

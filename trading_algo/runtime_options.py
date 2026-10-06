@@ -59,6 +59,9 @@ STRATEGY_REGISTRY: dict[str, StrategyRegistration] = {
             "stop_loss_pct": 0.036,
             "take_profit_pct": 0.0,
             "retrace_frac": 0.17,
+            "volume_mode": "reverse",
+            "volume_window_days": 30,
+            "volume_multiplier": 0.45,
         },
     ),
     OpenCloseCrossStrategy.__name__: StrategyRegistration(
