@@ -52,6 +52,85 @@ class BinanceRestAdapter(ExchangeAdapter):
         signed: bool = False,
         max_retries: int | None = None,
     ) -> Any:
+        try:
+            return self._request_with_retries(
+                method,
+                path,
+                params=params,
+                signed=signed,
+                max_retries=max_retries,
+            )
+        except BinanceAPIError as exc:
+            if not signed or exc.code != -1021:
+                raise
+
+        # A timestamp rejection is distinct from an uncertain submission.
+        # Only this explicit response permits clock correction and replay here.
+        self._synchronize_server_time()
+
+        try:
+            return self._request_with_retries(
+                method,
+                path,
+                params=params,
+                signed=signed,
+                max_retries=max_retries,
+            )
+        except BinanceAPIError as exc:
+            if exc.code != -1021:
+                raise
+
+            raise RecoverableExchangeError(
+                "Binance rejected the request timestamp after clock "
+                "synchronization; check host clock synchronization "
+                "and request latency"
+            ) from exc
+
+    def _synchronize_server_time(self) -> None:
+        # The currently supported adapters use /api/v3/time for Spot and
+        # /fapi/v1/time for USD-M Futures. Use the same host/environment.
+        time_path = self.klines_path.rsplit("/", 1)[0] + "/time"
+
+        started_ms = now_ms()
+        payload = self._request_with_retries(
+            "GET",
+            time_path,
+            signed=False,
+        )
+        finished_ms = now_ms()
+
+        try:
+            server_time_ms = int(payload["serverTime"])
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise RecoverableExchangeError(
+                "Binance server-time response is invalid"
+            ) from exc
+
+        if server_time_ms <= 0 or finished_ms < started_ms:
+            raise RecoverableExchangeError(
+                "Cannot synchronize Binance time: invalid server time "
+                "or local clock changed during synchronization"
+            )
+
+        # Estimate the local timestamp corresponding to the server response,
+        # compensating for approximately half the round-trip duration.
+        local_midpoint_ms = (started_ms + finished_ms) // 2
+        self._server_time_offset_ms = server_time_ms - local_midpoint_ms
+
+        logger.warning(
+            "Binance clock synchronized offset_ms=%s round_trip_ms=%s",
+            self._server_time_offset_ms,
+            finished_ms - started_ms,
+        )
+
+    def _request_with_retries(
+        self,
+        method: str,
+        path: str,
+        params: dict[str, Any] | None = None,
+        signed: bool = False,
+        max_retries: int | None = None,
+    ) -> Any:
         method = method.upper()
         params = {
             key: value for key, value in (params or {}).items() if value is not None
@@ -80,7 +159,9 @@ class BinanceRestAdapter(ExchangeAdapter):
             request_params = dict(params)
 
             if signed:
-                request_params["timestamp"] = now_ms()
+                request_params["timestamp"] = now_ms() + getattr(
+                    self, "_server_time_offset_ms", 0
+                )
                 query = urlencode(request_params, doseq=True)
                 request_params["signature"] = hmac.new(
                     self.config.binance_api_secret.encode(),
