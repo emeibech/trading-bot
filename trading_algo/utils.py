@@ -148,3 +148,58 @@ def parse_date_input_to_ms(
         return ivalue
 
     raise TypeError(f"Unsupported date input type: {type(value).__name__}")
+
+
+def wilder_rsi(source: pd.Series, length: int) -> pd.Series:
+    """
+    Calculate RSI using SMA-seeded Wilder smoothing.
+
+    The first value requires `length` price changes, hence `length + 1` prices.
+    Missing prices reset initialization.
+
+    Boundary convention: zero average loss returns 100, including a completely
+    flat initialized window; otherwise zero average gain returns 0.
+    """
+    if isinstance(length, bool) or not isinstance(length, int) or length < 1:
+        raise ValueError("RSI length must be a positive integer")
+
+    change = source.astype(float).diff()
+    gain = change.clip(lower=0)
+    loss = (-change).clip(lower=0)
+
+    gain_values = gain.to_numpy(dtype=float)
+    loss_values = loss.to_numpy(dtype=float)
+    gain_seeds = gain.rolling(length).mean().to_numpy(dtype=float)
+    loss_seeds = loss.rolling(length).mean().to_numpy(dtype=float)
+
+    values = np.full(len(source), np.nan)
+    average_gain = np.nan
+    average_loss = np.nan
+    alpha = 1.0 / length
+
+    for i, (current_gain, current_loss) in enumerate(
+        zip(gain_values, loss_values, strict=True)
+    ):
+        if np.isnan(current_gain) or np.isnan(current_loss):
+            average_gain = np.nan
+            average_loss = np.nan
+            continue
+
+        if np.isnan(average_gain) or np.isnan(average_loss):
+            average_gain = gain_seeds[i]
+            average_loss = loss_seeds[i]
+        else:
+            average_gain = alpha * current_gain + (1.0 - alpha) * average_gain
+            average_loss = alpha * current_loss + (1.0 - alpha) * average_loss
+
+        if np.isnan(average_gain) or np.isnan(average_loss):
+            continue
+
+        if average_loss == 0:
+            values[i] = 100.0
+        elif average_gain == 0:
+            values[i] = 0.0
+        else:
+            values[i] = 100.0 - 100.0 / (1.0 + average_gain / average_loss)
+
+    return pd.Series(values, index=source.index, name="rsi")

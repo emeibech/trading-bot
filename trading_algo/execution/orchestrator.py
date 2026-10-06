@@ -180,10 +180,8 @@ class TradeOrchestrator:
             if self.mode == Mode.LIVE and self._active_limit_order is not None:
                 self._cancel_active_limit_order_locked(reason="reconcile_previous_tick")
 
-            lookback = lookback_bars or max(
-                self.strategy.warmup_bars() + 20,
-                200,
-            )
+            lookback = lookback_bars or self.strategy.lookback_bars(self.interval)
+
             candles = self.adapter.get_recent_closed_klines(
                 self.symbol,
                 self.interval,

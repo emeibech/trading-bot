@@ -291,13 +291,50 @@ class BinanceRestAdapter(ExchangeAdapter):
         return df
 
     def get_recent_closed_klines(
-        self, symbol: str, interval: str, lookback: int = 500
+        self,
+        symbol: str,
+        interval: str,
+        lookback: int = 500,
     ) -> pd.DataFrame:
-        df = self.get_klines(symbol=symbol, interval=interval, limit=lookback)
+        if isinstance(lookback, bool) or not isinstance(lookback, int) or lookback < 1:
+            raise ValueError("lookback must be a positive integer")
+
+        interval = normalize_interval(interval)
+        cutoff = now_ms() - 1
+
+        if lookback < 1000:
+            # One additional candle allows for the currently forming candle.
+            df = self.get_klines(
+                symbol=symbol,
+                interval=interval,
+                end_time=cutoff,
+                limit=lookback + 1,
+            )
+        else:
+            step_ms = interval_to_ms(interval)
+            if step_ms <= 0:
+                raise ValueError("interval must have a positive duration")
+
+            current_open = (cutoff // step_ms) * step_ms
+            start_time = max(0, current_open - lookback * step_ms)
+
+            df = self.get_historical_klines(
+                symbol=symbol,
+                interval=interval,
+                start_time=start_time,
+                end_time=cutoff,
+                page_limit=1000,
+            )
+
         if df.empty:
             return df
-        t = now_ms()
-        return df[df["close_time"] <= t].reset_index(drop=True)
+
+        return (
+            df.loc[df["close_time"] <= cutoff]
+            .sort_values("open_time")
+            .tail(lookback)
+            .reset_index(drop=True)
+        )
 
     def get_earliest_timestamp(self, symbol: str, interval: str) -> int:
         df = self.get_klines(symbol=symbol, interval=interval, start_time=0, limit=1)
@@ -314,13 +351,20 @@ class BinanceRestAdapter(ExchangeAdapter):
         page_limit: int = 1000,
         pause_seconds: float = 0.05,
     ) -> pd.DataFrame:
+        interval = normalize_interval(interval)
         start = (
             start_time
             if start_time is not None
             else self.get_earliest_timestamp(symbol, interval)
         )
-        end = end_time if end_time is not None else now_ms()
+
+        # Snapshot availability once so pagination cannot include a candle that
+        # closes during this fetch.
+        available_end = now_ms() - 1
+        end = available_end if end_time is None else min(end_time, available_end)
         step_ms = interval_to_ms(interval)
+        if step_ms <= 0:
+            raise ValueError("interval must have a positive duration")
 
         parts: list[pd.DataFrame] = []
         cursor = start
@@ -359,8 +403,8 @@ class BinanceRestAdapter(ExchangeAdapter):
             .sort_values("open_time")
             .reset_index(drop=True)
         )
-        out = out[out["open_time"] <= end].reset_index(drop=True)
-        return out
+
+        return out.loc[out["close_time"] <= end].reset_index(drop=True)
 
     @staticmethod
     def _extract_symbol_rules(

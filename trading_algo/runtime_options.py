@@ -9,12 +9,18 @@ from typing import Any
 from .backtesting.date_range import BacktestDateRange, BacktestInterval
 from .models import MarketType, SizeMode, SizingSpec
 from .strategies.base import Strategy
+from .strategies.bollinger_rsi import BollingerRsiStrategy
+from .strategies.bollinger_rsi_oversold import BollingerRsiOversoldStrategy
+from .strategies.daily_close_comparison import DailyCloseComparisonStrategy
+from .strategies.flawless_victory import FlawlessVictoryStrategy
+from .strategies.open_close_cross import OpenCloseCrossStrategy
 from .strategies.sqzmom_reversal import SqzMomReversalStrategy
+from .strategies.vix_fix_stochastic import VixFixStochasticStrategy
 from .utils import interval_to_ms, normalize_interval
 
 _DEFAULT_BACKTEST_START_DATE = "2026-08-01"
 _DEFAULT_BACKTEST_END_DATE = "2026-09-28"
-_DEFAULT_STRATEGY_KEY = "SqzMomReversalStrategy"
+_DEFAULT_STRATEGY_KEY = "BollingerRsiOversoldStrategy"
 
 _DEFAULT_SYMBOL = "ETHUSDC"
 _DEFAULT_LEVERAGE = 10
@@ -54,6 +60,24 @@ STRATEGY_REGISTRY: dict[str, StrategyRegistration] = {
             "take_profit_pct": 0.0,
             "retrace_frac": 0.17,
         },
+    ),
+    OpenCloseCrossStrategy.__name__: StrategyRegistration(
+        strategy_cls=OpenCloseCrossStrategy, default_params={}
+    ),
+    DailyCloseComparisonStrategy.__name__: StrategyRegistration(
+        strategy_cls=DailyCloseComparisonStrategy, default_params={}
+    ),
+    FlawlessVictoryStrategy.__name__: StrategyRegistration(
+        strategy_cls=FlawlessVictoryStrategy, default_params={}
+    ),
+    BollingerRsiStrategy.__name__: StrategyRegistration(
+        strategy_cls=BollingerRsiStrategy, default_params={}
+    ),
+    VixFixStochasticStrategy.__name__: StrategyRegistration(
+        strategy_cls=VixFixStochasticStrategy, default_params={}
+    ),
+    BollingerRsiOversoldStrategy.__name__: StrategyRegistration(
+        strategy_cls=BollingerRsiOversoldStrategy, default_params={}
     ),
 }
 
