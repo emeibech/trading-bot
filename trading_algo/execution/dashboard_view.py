@@ -137,16 +137,28 @@ def build_dashboard_view(
         DashboardRow("Signal", signal.upper(), signal_style),
         DashboardRow("Momentum", _number(tick.get("momentum"), 6)),
     ]
+    strategy_rows.extend(_volume_rows(tick))
+
     stop_price = None
     take_price = None
 
     if position is not None:
         side = position["side"]
-        exit_target = tick.get("sell_level" if side == "long" else "buy_level")
+        volume = (tick.get("diagnostics") or {}).get("volume") or {}
+        reversed_direction = volume.get("reverse_active") is True
+
+        # A reversed buy signal targets SHORT, so the momentum mapping for
+        # closing/reversing an existing position is also inverted.
+        exit_target_key = (
+            ("buy_level" if side == "long" else "sell_level")
+            if reversed_direction
+            else ("sell_level" if side == "long" else "buy_level")
+        )
+
         strategy_rows.append(
             DashboardRow(
                 "Exit / reversal momentum target",
-                _number(exit_target, 6),
+                _number(tick.get(exit_target_key), 6),
             )
         )
 
@@ -172,10 +184,6 @@ def build_dashboard_view(
                 "Configured take-profit price",
                 _number(take_price, 4),
                 "green",
-            ),
-            DashboardRow(
-                "Threshold note",
-                "Targets are dynamic. Crossing and position rules still apply.",
             ),
         ]
     )
@@ -254,6 +262,55 @@ def build_dashboard_view(
         ),
         activity=tuple(activity),
     )
+
+
+def _volume_rows(tick: dict[str, Any]) -> list[DashboardRow]:
+    volume = (tick.get("diagnostics") or {}).get("volume")
+    if not volume:
+        return []
+
+    mode = volume.get("mode")
+    ready = volume.get("ready") is True
+
+    state_labels = {
+        "disabled": ("Disabled", "dim"),
+        "warming_up": ("History unavailable · entries blocked", "yellow"),
+        "normal": ("Normal direction", "green"),
+        "filtered": ("Filter active · entries blocked", "yellow"),
+        "reversed": ("Reverse active · direction inverted", "magenta"),
+    }
+    state_label, state_style = state_labels.get(
+        volume.get("state"),
+        ("Unavailable", "dim"),
+    )
+
+    threshold_display = (
+        "Not applied"
+        if mode == "off"
+        else _number(volume.get("threshold"), 6)
+        if ready
+        else "Unavailable"
+    )
+
+    return [
+        DashboardRow(
+            "Volume history window",
+            f"{volume.get('window_days', '—')} days",
+        ),
+        DashboardRow(
+            "Volume multiplier",
+            f"{_number(volume.get('multiplier'), 3)}×",
+        ),
+        DashboardRow(
+            "Volume state",
+            state_label,
+            state_style,
+        ),
+        DashboardRow(
+            "Volume threshold",
+            threshold_display,
+        ),
+    ]
 
 
 def _number(

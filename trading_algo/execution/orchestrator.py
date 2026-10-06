@@ -543,6 +543,7 @@ class TradeOrchestrator:
         balance: float | None,
     ) -> dict[str, Any]:
         candle = None
+        diagnostics: dict[str, Any] = {}
 
         if row is not None:
             candle = {
@@ -552,8 +553,9 @@ class TradeOrchestrator:
                 "open": float(row["open"]) if "open" in row else None,
                 "high": float(row["high"]) if "high" in row else None,
                 "low": float(row["low"]) if "low" in row else None,
-                "volume": (float(row["volume"]) if "volume" in row else None),
+                "volume": float(row["volume"]) if "volume" in row else None,
             }
+            diagnostics = self.strategy.diagnostics(row)
 
         return {
             "observed_at": utc_now_iso(),
@@ -572,7 +574,8 @@ class TradeOrchestrator:
             "momentum": decision.momentum if decision else None,
             "buy_level": decision.buy_level if decision else None,
             "sell_level": decision.sell_level if decision else None,
-            "position": (self.position.to_dict() if self.position else None),
+            "diagnostics": diagnostics,
+            "position": self.position.to_dict() if self.position else None,
             "balance_quote": balance,
         }
 

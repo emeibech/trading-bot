@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from typing import Any
 
 import pandas as pd
 
@@ -18,13 +19,16 @@ class Strategy(ABC):
         raise NotImplementedError
 
     def lookback_bars(self, interval: str) -> int:
-        """
-        Number of base candles to fetch for a live decision.
-
-        Strategies using calendar periods can override this because their
-        history requirements depend on the execution interval.
-        """
         return max(self.warmup_bars() + 20, 200)
+
+    def diagnostics(self, row: pd.Series) -> dict[str, Any]:
+        """
+        JSON-serializable observations for the supplied prepared candle.
+
+        Diagnostics describe strategy conditions, not confirmed order execution.
+        Implementations must not perform I/O or mutate strategy state.
+        """
+        return {}
 
     @abstractmethod
     def prepare(self, candles: pd.DataFrame) -> pd.DataFrame:
@@ -32,6 +36,9 @@ class Strategy(ABC):
 
     @abstractmethod
     def decide(
-        self, prepared: pd.DataFrame, idx: int, position: Position | None
+        self,
+        prepared: pd.DataFrame,
+        idx: int,
+        position: Position | None,
     ) -> StrategyDecision:
         raise NotImplementedError

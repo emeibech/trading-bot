@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from math import ceil, isfinite
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -432,3 +433,58 @@ class SqzMomReversalStrategy(Strategy):
             decision.actions.append(action(entry_kind, entry_reason, signal))
 
         return decision
+
+    def diagnostics(self, row: pd.Series) -> dict[str, Any]:
+        current_volume = safe_float(row.get("volume"))
+        average_volume = safe_float(row.get("volume_average"))
+        threshold = safe_float(row.get("volume_threshold"))
+
+        enabled = self.volume_mode != "off"
+        ready = enabled and (
+            bool(row.get("volume_ready", False))
+            and current_volume is not None
+            and average_volume is not None
+            and threshold is not None
+        )
+        high_volume = current_volume > threshold if ready else None
+        low_volume = ready and not high_volume
+
+        filter_active = self.volume_mode == "filter" and low_volume
+        reverse_active = self.volume_mode == "reverse" and low_volume
+        entries_allowed = not enabled or (
+            ready and (high_volume or self.volume_mode == "reverse")
+        )
+
+        if not enabled:
+            state = "disabled"
+        elif not ready:
+            state = "warming_up"
+        elif high_volume:
+            state = "normal"
+        elif filter_active:
+            state = "filtered"
+        else:
+            state = "reversed"
+
+        relative_volume = (
+            current_volume / average_volume if ready and average_volume > 0 else None
+        )
+
+        return {
+            "volume": {
+                "mode": self.volume_mode,
+                "window_days": self.volume_window_days,
+                "multiplier": self.volume_multiplier,
+                "current": current_volume,
+                "average": average_volume,
+                "threshold": threshold,
+                "ready": ready,
+                "high_volume": high_volume,
+                "relative_volume": relative_volume,
+                "filter_active": filter_active,
+                "reverse_active": reverse_active,
+                "entries_allowed": entries_allowed,
+                "state": state,
+                "candle_close_time": int(row["close_time"]),
+            }
+        }
