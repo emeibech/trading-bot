@@ -492,36 +492,27 @@ class BinanceRestAdapter(ExchangeAdapter):
 
     @staticmethod
     def _extract_symbol_rules(
-        symbol: str, base_asset: str, quote_asset: str, filters: list[dict[str, Any]]
+        symbol: str,
+        base_asset: str,
+        quote_asset: str,
+        filters: list[dict[str, Any]],
     ) -> SymbolRules:
-        step_size = 0.0
-        min_qty = 0.0
-        min_notional = 0.0
-
-        market_lot = next(
-            (f for f in filters if f["filterType"] == "MARKET_LOT_SIZE"), None
-        )
-        lot = next((f for f in filters if f["filterType"] == "LOT_SIZE"), None)
-        qty_filter = market_lot or lot
-        if qty_filter:
-            step_size = float(qty_filter.get("stepSize", 0))
-            min_qty = float(qty_filter.get("minQty", 0))
-
-        mn = next((f for f in filters if f["filterType"] == "MIN_NOTIONAL"), None)
-        if mn:
-            min_notional = float(mn.get("minNotional", 0))
-
-        notional = next((f for f in filters if f["filterType"] == "NOTIONAL"), None)
-        if notional and min_notional == 0:
-            min_notional = float(notional.get("minNotional", 0))
+        by_type = {item["filterType"]: item for item in filters}
+        lot = by_type.get("LOT_SIZE", {})
+        price_filter = by_type.get("PRICE_FILTER", {})
+        notional = by_type.get("NOTIONAL") or by_type.get("MIN_NOTIONAL", {})
 
         return SymbolRules(
             symbol=symbol,
             base_asset=base_asset,
             quote_asset=quote_asset,
-            step_size=step_size,
-            min_qty=min_qty,
-            min_notional=min_notional,
+            step_size=float(lot.get("stepSize", 0)),
+            min_qty=float(lot.get("minQty", 0)),
+            # Futures MIN_NOTIONAL uses "notional".
+            min_notional=float(
+                notional.get("minNotional", notional.get("notional", 0))
+            ),
+            tick_size=float(price_filter.get("tickSize", 0)),
         )
 
     @staticmethod

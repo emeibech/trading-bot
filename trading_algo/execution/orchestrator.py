@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 import threading
 import time
-from decimal import Decimal
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from typing import Any
 
 import pandas as pd
@@ -631,6 +631,9 @@ class TradeOrchestrator:
         row: pd.Series,
     ) -> None:
         price = float(row["close"])
+
+        expires_at_ms = int(row["close_time"]) + 1 + interval_to_ms(self.interval)
+
         event_base = {
             "ts": utc_now_iso(),
             "symbol": self.symbol,
@@ -716,6 +719,7 @@ class TradeOrchestrator:
                     quantity=qty,
                     fallback_price=price,
                     reduce_only=False,
+                    expires_at_ms=expires_at_ms,
                 )
                 executed_qty = execution["executed_qty"]
 
@@ -802,6 +806,7 @@ class TradeOrchestrator:
                     quantity=qty,
                     fallback_price=price,
                     reduce_only=False,
+                    expires_at_ms=expires_at_ms,
                 )
                 executed_qty = execution["executed_qty"]
 
@@ -893,6 +898,8 @@ class TradeOrchestrator:
                     quantity=qty,
                     fallback_price=price,
                     reduce_only=self.market_type != MarketType.SPOT,
+                    expires_at_ms=expires_at_ms,
+                    force_market=action.reason == "stop_loss",
                 )
                 executed_qty = execution["executed_qty"]
 
@@ -991,6 +998,8 @@ class TradeOrchestrator:
                     quantity=qty,
                     fallback_price=price,
                     reduce_only=True,
+                    expires_at_ms=expires_at_ms,
+                    force_market=action.reason == "stop_loss",
                 )
                 executed_qty = execution["executed_qty"]
 
@@ -1037,11 +1046,26 @@ class TradeOrchestrator:
         quantity: float,
         fallback_price: float,
         reduce_only: bool,
+        expires_at_ms: int,
+        force_market: bool = False,
     ) -> dict[str, Any]:
-        requested_qty = float(quantity)
+        """
+        Regular executions remain post-only inside a fixed ±2 bps price band.
 
-        if not math.isfinite(requested_qty):
-            raise ValueError("order quantity must be finite")
+        Stop-loss execution bypasses the maker policy. Explicit session
+        cancellation continues to use _close_position_immediately_locked().
+
+        Expiry initiates cancellation; exchange latency can delay settlement.
+        """
+        side = side.upper()
+        if side not in {"BUY", "SELL"}:
+            raise ValueError(f"Unsupported side: {side}")
+
+        requested_qty = float(quantity)
+        if not math.isfinite(requested_qty) or requested_qty < 0:
+            raise ValueError("order quantity must be finite and non-negative")
+        if not math.isfinite(fallback_price) or fallback_price <= 0:
+            raise ValueError("reference price must be positive and finite")
 
         empty_execution = {
             "requested_qty": requested_qty,
@@ -1066,11 +1090,10 @@ class TradeOrchestrator:
 
         if self._active_limit_order is not None:
             raise RecoverableExchangeError(
-                "Cannot submit another order while a previous "
-                "limit order remains unresolved"
+                "Cannot submit while a previous limit order remains unresolved"
             )
 
-        if not self.config.live_prefer_limit_orders:
+        if force_market:
             response = self.adapter.place_market_order(
                 self.symbol,
                 side,
@@ -1078,233 +1101,271 @@ class TradeOrchestrator:
                 reduce_only=reduce_only,
             )
             return self._single_order_execution(
-                policy="market",
+                policy="stop_loss_market",
                 requested_qty=requested_qty,
                 response=response,
                 fallback_price=fallback_price,
             )
 
-        poll_seconds = self.config.live_order_status_poll_seconds
-        if not math.isfinite(poll_seconds) or poll_seconds <= 0:
-            raise ValueError(
-                "live_order_status_poll_seconds must be positive and finite"
-            )
+        # These defaults define the agreed execution policy rather than exposing
+        # a collection of independent tuning parameters.
+        poll_seconds = 5.0
+        minimum_rest_seconds = 30.0
+        tolerance = Decimal("0.0002")  # 0.02% = 2 bps
 
-        execution_seconds = interval_to_ms(self.interval) / 1000.0
-        if execution_seconds <= 0:
-            raise ValueError("execution interval must be positive")
-
-        # Fixed for the entire execution; rejections and replacements do not reset it.
-        deadline = time.monotonic() + execution_seconds
-        reprice_seconds = 5.0
-        requested_decimal = Decimal(str(requested_qty))
-        executed_decimal = Decimal(0)
-        epsilon_decimal = Decimal(str(_EPSILON))
+        reference = Decimal(str(fallback_price))
+        tick = Decimal(str(self.rules.tick_size))
         step = Decimal(str(self.rules.step_size))
+        epsilon = Decimal(str(_EPSILON))
+        requested = Decimal(str(requested_qty))
+        executed = Decimal(0)
 
+        if not tick.is_finite() or tick <= 0:
+            raise ValueError("maker execution requires a positive symbol tick_size")
+        if not step.is_finite() or step <= 0:
+            raise ValueError("maker execution requires a positive symbol step_size")
+
+        def round_price(price: Decimal, rounding: str) -> Decimal:
+            return (price / tick).to_integral_value(rounding=rounding) * tick
+
+        lower = round_price(
+            reference * (1 - tolerance),
+            ROUND_CEILING,
+        )
+        upper = round_price(
+            reference * (1 + tolerance),
+            ROUND_FLOOR,
+        )
+        reprice_threshold = 2 * tick
+
+        # All actions for the candle receive the same absolute expiry.
+        deadline = time.monotonic() + max(
+            (expires_at_ms - now_ms()) / 1000.0,
+            0.0,
+        )
+
+        active: dict[str, Any] | None = None
         avg_price: float | None = None
-        limit_responses: list[dict[str, Any]] = []
-        market_details: dict[str, Any] | None = None
+        responses: list[dict[str, Any]] = []
         last_reject: str | None = None
+        end_reason = "expired"
 
-        def remaining_quantity() -> float:
-            remaining = requested_decimal - executed_decimal
-            if remaining < -epsilon_decimal:
+        def remaining_quantity() -> Decimal:
+            remaining = requested - executed
+            if remaining < -epsilon:
                 raise OrderSubmissionUncertain(
-                    "Orders report more execution than requested; "
-                    "verify Binance state before submitting another order"
+                    "Orders report more execution than requested"
                 )
+            return (max(remaining, Decimal(0)) // step) * step
 
-            remaining = max(remaining, Decimal(0))
-            if step > 0:
-                remaining = (remaining // step) * step
-            return float(remaining)
+        def finish_active(reason: str) -> None:
+            nonlocal active, executed, avg_price
 
-        def account_execution(execution: dict[str, Any]) -> None:
-            nonlocal executed_decimal, avg_price
+            if active is None:
+                return
 
+            # A fresh query resolves fills that occurred since the last poll,
+            # including fills racing with cancellation.
+            final_state, cancel_response = self._settle_limit_order_locked(
+                active["order_id"],
+            )
+            execution = self._single_order_execution(
+                policy="post_only_limit",
+                requested_qty=float(active["quantity"]),
+                response=final_state,
+                fallback_price=float(active["price"]),
+                exchange_response={
+                    "placement": active["placement"],
+                    "cancel": cancel_response,
+                    "final": final_state,
+                    "settlement_reason": reason,
+                },
+            )
             filled = Decimal(str(execution["executed_qty"]))
-            new_total = executed_decimal + filled
-            if new_total > requested_decimal + epsilon_decimal:
+            if executed + filled > requested + epsilon:
                 raise OrderSubmissionUncertain(
-                    "Orders report more execution than requested; "
-                    "verify Binance state before submitting another order"
+                    "Orders report more execution than requested"
                 )
 
             avg_price = self._weighted_avg_price(
-                qty_a=float(executed_decimal),
+                qty_a=float(executed),
                 price_a=avg_price,
                 qty_b=float(filled),
                 price_b=execution["avg_price"],
             )
-            executed_decimal = new_total
+            executed += filled
+            responses.append(execution["exchange_response"])
 
-        while not self._stop_requested.is_set() and time.monotonic() < deadline:
-            remaining_qty = remaining_quantity()
-            if remaining_qty <= _EPSILON:
-                break
-
-            book = self.adapter.get_book_ticker(self.symbol)
-            limit_price = self._post_only_limit_price(side=side, book=book)
-
-            # A book request can consume the remainder of the execution window.
-            if self._stop_requested.is_set() or time.monotonic() >= deadline:
-                break
-
-            try:
-                placement = self.adapter.place_limit_order(
-                    self.symbol,
-                    side,
-                    remaining_qty,
-                    limit_price,
-                    reduce_only=reduce_only,
-                    post_only=True,
-                )
-            except BinanceAPIError as exc:
-                # Spot uses -2010 for multiple errors: only this specific message
-                # identifies a definitive post-only rejection.
-                spot_post_only_reject = (
-                    self.market_type == MarketType.SPOT
-                    and exc.code == -2010
-                    and "order would immediately match and take" in str(exc).lower()
-                )
-                if exc.code != -5022 and not spot_post_only_reject:
-                    raise
-
-                last_reject = str(exc)
-                self._stop_requested.wait(
-                    timeout=min(
-                        reprice_seconds,
-                        max(deadline - time.monotonic(), 0.0),
-                    )
-                )
-                continue
-
-            if placement.get("orderId") is None:
-                raise OrderSubmissionUncertain(
-                    "Limit placement response has no order ID; "
-                    "verify Binance orders and positions before resuming"
-                )
-
-            order_id = int(placement["orderId"])
-            self._set_active_limit_order(
-                {
-                    "order_id": order_id,
-                    "side": side,
-                    "quantity": remaining_qty,
-                    "reduce_only": reduce_only,
-                    "price": limit_price,
-                    "placement": placement,
-                }
-            )
-
-            self.session.append_event(
-                {
-                    "ts": utc_now_iso(),
-                    "type": "limit_order_submitted",
-                    "symbol": self.symbol,
-                    "order_id": order_id,
-                    "side": side,
-                    "quantity": remaining_qty,
-                    "reduce_only": reduce_only,
-                    "price": limit_price,
-                    "placement": placement,
-                }
-            )
-
-            # Keep tracking until terminal state and execution are both confirmed.
-            # Any exception below leaves this order available for reconciliation.
-            state = placement
-            reprice_at = min(
-                time.monotonic() + reprice_seconds,
-                deadline,
-            )
-
-            while (
-                str(state.get("status", "")).upper()
-                not in self._TERMINAL_ORDER_STATUSES
-            ):
-                wait_seconds = reprice_at - time.monotonic()
-                if wait_seconds <= 0:
-                    break
-
-                if self._stop_requested.wait(timeout=min(poll_seconds, wait_seconds)):
-                    break
-
-                state = self.adapter.get_order(self.symbol, order_id)
-
-            final_state, cancel_response = self._settle_limit_order_locked(
-                order_id,
-                known_state=state,
-            )
-            execution = self._single_order_execution(
-                policy="post_only_limit",
-                requested_qty=remaining_qty,
-                response=final_state,
-                fallback_price=limit_price,
-                exchange_response={
-                    "placement": placement,
-                    "cancel": cancel_response,
-                    "final": final_state,
-                },
-            )
-            account_execution(execution)
-            limit_responses.append(execution["exchange_response"])
+            # Account each order exactly once, after its execution is final.
             self._set_active_limit_order(None)
+            active = None
 
-            # Terminal unfilled orders can arrive immediately (e.g. GTX expiry).
-            # Avoid spinning through replacements faster than the intended cadence.
-            if remaining_quantity() > _EPSILON:
-                self._stop_requested.wait(
-                    timeout=max(reprice_at - time.monotonic(), 0.0)
+        def wait_for_next_poll() -> None:
+            self._stop_requested.wait(
+                timeout=min(
+                    poll_seconds,
+                    max(deadline - time.monotonic(), 0.0),
                 )
+            )
+
+        if lower > upper:
+            end_reason = "empty_price_band"
+        else:
+            while not self._stop_requested.is_set() and time.monotonic() < deadline:
+                if active is not None:
+                    state = self.adapter.get_order(
+                        self.symbol,
+                        active["order_id"],
+                    )
+                    if (
+                        str(state.get("status", "")).upper()
+                        in self._TERMINAL_ORDER_STATUSES
+                    ):
+                        finish_active("terminal")
+
+                remaining = remaining_quantity()
+                if remaining <= epsilon:
+                    end_reason = "quantity_complete"
+                    break
+
+                book = self.adapter.get_book_ticker(self.symbol)
+                bid = Decimal(str(book["bid_price"]))
+                ask = Decimal(str(book["ask_price"]))
+
+                if not bid.is_finite() or not ask.is_finite() or bid <= 0 or ask <= bid:
+                    wait_for_next_poll()
+                    continue
+
+                if side == "BUY":
+                    candidate = round_price(min(bid, upper), ROUND_FLOOR)
+                    valid = lower <= candidate <= upper and candidate < ask
+                else:
+                    candidate = round_price(max(ask, lower), ROUND_CEILING)
+                    valid = lower <= candidate <= upper and candidate > bid
+
+                if self._stop_requested.is_set() or time.monotonic() >= deadline:
+                    break
+
+                if active is not None:
+                    rested = time.monotonic() - active["submitted_at"]
+                    improvement = (
+                        candidate - active["price"]
+                        if side == "BUY"
+                        else active["price"] - candidate
+                    )
+
+                    if (
+                        valid
+                        and rested >= minimum_rest_seconds
+                        and improvement >= reprice_threshold
+                    ):
+                        finish_active("reprice")
+                        # Refresh quotes and remaining quantity before replacement.
+                        continue
+
+                    wait_for_next_poll()
+                    continue
+
+                if not valid:
+                    wait_for_next_poll()
+                    continue
+
+                if remaining < Decimal(
+                    str(self.rules.min_qty)
+                ) or remaining * candidate < Decimal(str(self.rules.min_notional)):
+                    end_reason = "untradable_remainder"
+                    break
+
+                try:
+                    placement = self.adapter.place_limit_order(
+                        self.symbol,
+                        side,
+                        float(remaining),
+                        float(candidate),
+                        reduce_only=reduce_only,
+                        post_only=True,
+                    )
+                except BinanceAPIError as exc:
+                    spot_reject = (
+                        self.market_type == MarketType.SPOT
+                        and exc.code == -2010
+                        and "order would immediately match and take" in str(exc).lower()
+                    )
+                    if exc.code != -5022 and not spot_reject:
+                        raise
+                    last_reject = str(exc)
+                    wait_for_next_poll()
+                    continue
+
+                if placement.get("orderId") is None:
+                    raise OrderSubmissionUncertain(
+                        "Limit placement has no order ID; reconcile before resuming"
+                    )
+
+                active = {
+                    "order_id": int(placement["orderId"]),
+                    "quantity": remaining,
+                    "price": candidate,
+                    "placement": placement,
+                    "submitted_at": time.monotonic(),
+                }
+                self._set_active_limit_order(
+                    {
+                        "order_id": active["order_id"],
+                        "side": side,
+                        "quantity": float(remaining),
+                        "reduce_only": reduce_only,
+                        "price": float(candidate),
+                        "placement": placement,
+                    }
+                )
+                self.session.append_event(
+                    {
+                        "ts": utc_now_iso(),
+                        "type": "limit_order_submitted",
+                        "symbol": self.symbol,
+                        "order_id": active["order_id"],
+                        "side": side,
+                        "quantity": float(remaining),
+                        "reduce_only": reduce_only,
+                        "price": float(candidate),
+                        "reference_price": fallback_price,
+                        "lower_bound": float(lower),
+                        "upper_bound": float(upper),
+                        "expires_at_ms": expires_at_ms,
+                        "placement": placement,
+                    }
+                )
+                wait_for_next_poll()
 
         stopped = self._stop_requested.is_set()
-        remaining_qty = remaining_quantity()
+        finish_active("stopped" if stopped else end_reason)
 
-        # Only the fixed deadline permits market fallback. In particular, a stop
-        # or an untradable rounded remainder must not trigger an early market order.
-        if not stopped and remaining_qty > _EPSILON and time.monotonic() >= deadline:
-            market_response = self.adapter.place_market_order(
-                self.symbol,
-                side,
-                remaining_qty,
-                reduce_only=reduce_only,
-            )
-            market_execution = self._single_order_execution(
-                policy="market_remainder",
-                requested_qty=remaining_qty,
-                response=market_response,
-                fallback_price=fallback_price,
-            )
-            account_execution(market_execution)
-            market_details = market_execution["exchange_response"]
-
-        executed_qty = float(executed_decimal)
-        if executed_decimal + epsilon_decimal >= requested_decimal:
+        if executed + epsilon >= requested:
             status = "FILLED"
         elif stopped:
-            status = "STOPPED" if executed_qty > _EPSILON else "ABORTED"
-        elif executed_qty > _EPSILON:
+            status = "STOPPED" if executed > epsilon else "ABORTED"
+        elif executed > epsilon:
             status = "PARTIALLY_FILLED"
         else:
             status = "NOT_FILLED"
 
-        policy = "post_only_limit_chase"
-        if stopped:
-            policy += "_stopped"
-        elif market_details is not None:
-            policy += "_then_market"
-
         return {
-            "policy": policy,
+            "policy": "bounded_post_only",
             "requested_qty": requested_qty,
-            "executed_qty": executed_qty,
+            "executed_qty": float(executed),
+            "unfilled_qty": float(max(requested - executed, Decimal(0))),
             "avg_price": avg_price,
             "status": status,
+            "end_reason": "stopped" if stopped else end_reason,
+            "reference_price": fallback_price,
+            "price_tolerance_bps": 2.0,
+            "lower_bound": float(lower),
+            "upper_bound": float(upper),
+            "expires_at_ms": expires_at_ms,
             "exchange_response": {
-                "limits": limit_responses,
-                "market_remainder": market_details,
+                "limits": responses,
+                "market_remainder": None,
             },
             "post_only_reject": last_reject,
         }

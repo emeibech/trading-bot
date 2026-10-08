@@ -52,6 +52,7 @@ class SymbolRules:
     step_size: float
     min_qty: float
     min_notional: float
+    tick_size: float = 0.0
 
 
 @dataclass
