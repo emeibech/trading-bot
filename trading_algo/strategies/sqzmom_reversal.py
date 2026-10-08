@@ -48,7 +48,7 @@ class SqzMomReversalStrategy(Strategy):
     length_kc: int = 20
     mult_kc: float = 1.5
     use_true_range: bool = True
-    stop_loss_pct: float = 0.036
+    stop_loss_pct: float = 0.045
     take_profit_pct: float = 0.0
     retrace_frac: float = 0.17
 
