@@ -215,7 +215,7 @@ def build_dashboard_view(
         DashboardRow("Candle volume", _number(candle.get("volume"), 4)),
         DashboardRow(
             "Failed ticks",
-            f"{failed_ticks}/3",
+            str(failed_ticks),
             "yellow" if failed_ticks else "green",
         ),
         DashboardRow(

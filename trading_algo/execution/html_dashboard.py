@@ -1,8 +1,19 @@
 from __future__ import annotations
 
+import logging
+import threading
+from collections import deque
+from collections.abc import Sequence
+from copy import deepcopy
+from datetime import UTC, datetime
 from html import escape
+from typing import Any
 
-from .dashboard_view import DashboardSection, DashboardView
+from .dashboard_view import (
+    DashboardSection,
+    DashboardView,
+    build_dashboard_view,
+)
 
 _REFRESH_SECONDS = 900
 
@@ -382,31 +393,121 @@ html.bg-light {{
 """
 
 
+class TradingDashboard:
+    """Cache ordered session snapshots without terminal output or external I/O."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._snapshots: dict[str, dict[str, Any]] = {}
+        self._activity: dict[str, deque[tuple[str, str, str]]] = {}
+
+    def update(self, snapshot: dict[str, Any]) -> None:
+        current = deepcopy(snapshot)
+        session_id = current["session"]["session_id"]
+
+        with self._lock:
+            previous = self._snapshots.get(session_id, {})
+            activity = self._activity.setdefault(session_id, deque(maxlen=5))
+
+            session = current.get("session", {})
+            previous_session = previous.get("session", {})
+            tick = current.get("tick", {})
+            previous_tick = previous.get("tick", {})
+            now = datetime.now(UTC).strftime("%H:%M:%S")
+
+            status = session.get("status", "running")
+            if status != previous_session.get("status"):
+                style = "red" if status == "failed" else "cyan"
+                activity.append((now, f"Session {status}", style))
+
+            failed_ticks = session.get("consecutive_failed_ticks", 0)
+            if failed_ticks != previous_session.get("consecutive_failed_ticks", 0):
+                if failed_ticks:
+                    activity.append(
+                        (
+                            now,
+                            f"Exchange unavailable; failed ticks {failed_ticks}",
+                            "yellow",
+                        )
+                    )
+                else:
+                    activity.append((now, "Exchange connection recovered", "green"))
+
+            if tick.get("observed_at") and (
+                tick.get("observed_at") != previous_tick.get("observed_at")
+            ):
+                actions = ", ".join(
+                    action["kind"] for action in tick.get("actions", [])
+                )
+                message = f"Signal: {tick.get('signal') or '—'}"
+                if actions:
+                    message += f"; proposed actions: {actions}"
+                activity.append((now, message, "white"))
+
+            # Updating a dict entry preserves its original insertion order.
+            self._snapshots[session_id] = current
+
+    def remove(self, session_id: str) -> None:
+        with self._lock:
+            self._snapshots.pop(session_id, None)
+            self._activity.pop(session_id, None)
+
+    def render_html(self, *, bg: str | None = None) -> str:
+        with self._lock:
+            cached = [
+                (deepcopy(snapshot), list(self._activity[session_id]))
+                for session_id, snapshot in self._snapshots.items()
+            ]
+
+        views = []
+        for snapshot, activity in cached:
+            session = snapshot["session"]
+            if not session.get("active"):
+                continue
+
+            if session.get("last_error"):
+                session["last_error"] = (
+                    "Session error. Details are available in the private service logs."
+                )
+
+            try:
+                view = build_dashboard_view(snapshot, activity)
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    "Could not render HTML dashboard session_id=%s",
+                    session["session_id"],
+                )
+                view = DashboardView(
+                    title=f"{session.get('symbol', '—')} · Dashboard unavailable",
+                    subtitle="Session details are temporarily unavailable.",
+                    status="UNAVAILABLE",
+                    status_style="yellow",
+                    sections=(),
+                    activity=(),
+                )
+
+            views.append((session["session_id"], view))
+
+        return render_dashboard_page(views, bg=bg)
+
+
 def render_dashboard_page(
-    view: DashboardView | None,
+    views: Sequence[tuple[str, DashboardView]],
     *,
     bg: str | None = None,
-    message: str = "There is no active session",
 ) -> str:
-    """Render a responsive, auto-refreshing page without scripts or I/O."""
+    """Render ordered sessions in one responsive, script-free page."""
     page_class = {
         "dark": "bg-dark",
         "light": "bg-light",
     }.get(bg, "bg-auto")
 
-    if view is None:
+    if not views:
         content = (
             '<section class="empty">'
             '<div class="empty-card">'
-            '<div class="empty-mark" aria-hidden="true">'
-            '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" '
-            'stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">'
-            '<rect x="3" y="3" width="18" height="18" rx="4" />'
-            '<path d="M7 14l3-4 4 5 3-5" />'
-            "</svg>"
-            "</div>"
-            '<p class="eyebrow">Trading session</p>'
-            f"<h1>{escape(message)}</h1>"
+            '<p class="eyebrow">Trading sessions</p>'
+            "<h1>There is no active trading session</h1>"
             '<p class="subtitle">'
             "Session details will appear here when available."
             "</p>"
@@ -414,41 +515,25 @@ def render_dashboard_page(
             "</section>"
         )
     else:
-        sections = "".join(_render_section(section) for section in view.sections)
-        activity = "".join(
-            "<li>"
-            f"<time>{escape(timestamp)}</time>"
-            f'<span class="{_tone_class(style)}">{escape(text)}</span>'
-            "</li>"
-            for timestamp, text, style in view.activity
+        content = "".join(
+            _render_session(session_id, view, index)
+            for index, (session_id, view) in enumerate(views, start=1)
         )
 
-        activity_section = (
-            '<section class="activity" aria-labelledby="activity-title">'
-            '<div class="activity-heading">'
-            '<h2 id="activity-title">Recent activity</h2>'
-            '<span class="timezone">UTC</span>'
-            "</div>"
-            f"<ul>{activity}</ul>"
-            "</section>"
-            if activity
-            else ""
-        )
+    session_css = """
+.session-block + .session-block {
+    margin-top: 2.5rem;
+    padding-top: 2rem;
+    border-top: 3px solid var(--accent);
+}
 
-        content = (
-            "<header>"
-            '<div class="heading">'
-            '<p class="eyebrow">Trading session</p>'
-            f"<h1>{escape(view.title)}</h1>"
-            f'<p class="subtitle">{escape(view.subtitle)}</p>'
-            "</div>"
-            f'<div class="status {_tone_class(view.status_style)}">'
-            f"<span>{escape(view.status)}</span>"
-            "</div>"
-            "</header>"
-            f'<div class="layout">{sections}</div>'
-            f"{activity_section}"
-        )
+.session-id {
+    margin: 0.4rem 0 0;
+    color: var(--muted);
+    font-size: 0.625rem;
+    overflow-wrap: anywhere;
+}
+"""
 
     return f"""<!doctype html>
 <html lang="en" class="{page_class}">
@@ -457,8 +542,8 @@ def render_dashboard_page(
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="robots" content="noindex, nofollow">
     <meta http-equiv="refresh" content="{_REFRESH_SECONDS}">
-    <title>Trading session</title>
-    <style>{_CSS}</style>
+    <title>Trading sessions</title>
+    <style>{_CSS}{session_css}</style>
 </head>
 <body>
     <main>
@@ -470,6 +555,53 @@ def render_dashboard_page(
 </body>
 </html>
 """
+
+
+def _render_session(
+    session_id: str,
+    view: DashboardView,
+    index: int,
+) -> str:
+    sections = "".join(_render_section(section) for section in view.sections)
+    activity = "".join(
+        "<li>"
+        f"<time>{escape(timestamp)}</time>"
+        f'<span class="{_tone_class(style)}">{escape(text)}</span>'
+        "</li>"
+        for timestamp, text, style in view.activity
+    )
+    activity_id = f"activity-title-{index}"
+    heading_id = f"session-title-{index}"
+
+    activity_section = (
+        f'<section class="activity" aria-labelledby="{activity_id}">'
+        '<div class="activity-heading">'
+        f'<h2 id="{activity_id}">Recent activity</h2>'
+        '<span class="timezone">UTC</span>'
+        "</div>"
+        f"<ul>{activity}</ul>"
+        "</section>"
+        if activity
+        else ""
+    )
+
+    return (
+        f'<article class="session-block" aria-labelledby="{heading_id}">'
+        "<header>"
+        '<div class="heading">'
+        f'<p class="eyebrow">Trading session {index}</p>'
+        f'<h1 id="{heading_id}">{escape(view.title)}</h1>'
+        f'<p class="subtitle">{escape(view.subtitle)}</p>'
+        f'<p class="session-id">Session ID: {escape(session_id)}</p>'
+        "</div>"
+        f'<div class="status {_tone_class(view.status_style)}">'
+        f"<span>{escape(view.status)}</span>"
+        "</div>"
+        "</header>"
+        f'<div class="layout">{sections}</div>'
+        f"{activity_section}"
+        "</article>"
+    )
 
 
 def _render_section(section: DashboardSection) -> str:
@@ -489,7 +621,6 @@ def _render_section(section: DashboardSection) -> str:
 
 
 def _tone_class(style: str) -> str:
-    # Only known classes reach markup; never interpolate arbitrary style text.
     tokens = set(style.split())
     for tone in ("red", "green", "yellow", "cyan", "blue", "magenta", "dim"):
         if tone in tokens:

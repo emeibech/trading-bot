@@ -31,8 +31,13 @@ SESSION_MANAGER = ActiveTradingSessionManager()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
+    global SESSION_MANAGER
+
     logger.info("Service starting")
     app.state.config = AppConfig.from_env()
+    SESSION_MANAGER = ActiveTradingSessionManager(
+        max_active_sessions=app.state.config.max_active_trading_sessions,
+    )
 
     try:
         yield
@@ -57,7 +62,16 @@ async def handle(request: Request) -> Response:
     try:
         if mode == "cancel":
             # Cancellation intentionally ignores the request body.
-            status, payload = await asyncio.to_thread(cancel_trade_session)
+            symbol = request.query_params.get("symbol")
+            if symbol is not None:
+                symbol = symbol.strip().upper()
+                if not symbol:
+                    raise ValueError("symbol must be a non-empty string")
+
+            status, payload = await asyncio.to_thread(
+                cancel_trade_session,
+                symbol,
+            )
         else:
             body = await _read_json_body(request)
             options = parse_run_options(body)
@@ -203,6 +217,7 @@ def start_trade_session(
 ) -> tuple[int, dict]:
     return SESSION_MANAGER.start(
         mode=mode,
+        symbol=options.symbol,
         orchestrator_factory=lambda: build_trade_orchestrator(
             config,
             mode,
@@ -211,8 +226,8 @@ def start_trade_session(
     )
 
 
-def cancel_trade_session() -> tuple[int, dict]:
-    return SESSION_MANAGER.cancel()
+def cancel_trade_session(symbol: str | None = None) -> tuple[int, dict]:
+    return SESSION_MANAGER.cancel(symbol=symbol)
 
 
 def run_backtest(config: AppConfig, options: RunOptions) -> dict:

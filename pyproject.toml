@@ -13,8 +13,7 @@ dependencies = [
   "pytest-asyncio",
   "pandas",
   "numpy",
-  "requests",
-  "rich"
+  "requests"
 ]
 authors = [
   { name = "Your Name", email = "you@example.com" },

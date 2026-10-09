@@ -19,6 +19,12 @@ class AppConfig:
     live_limit_order_timeout_seconds: float = 10.0
     live_order_status_poll_seconds: float = 0.5
     exchange_req_max_retries: int = 5
+    max_active_trading_sessions: int = 2
+
+    def __post_init__(self) -> None:
+        maximum = self.max_active_trading_sessions
+        if isinstance(maximum, bool) or not isinstance(maximum, int) or maximum < 1:
+            raise ValueError("max_active_trading_sessions must be a positive integer")
 
     @classmethod
     def from_env(cls, project_dir: str | Path | None = None) -> AppConfig:
@@ -45,6 +51,7 @@ class AppConfig:
             live_order_status_poll_seconds=mapping.get(
                 "LIVE_ORDER_STATUS_POLL_SECONDS"
             ),
+            max_active_trading_sessions=mapping.get("MAX_ACTIVE_TRADING_SESSIONS"),
         )
 
     @classmethod
@@ -61,48 +68,42 @@ class AppConfig:
         live_prefer_limit_orders: bool | str | None = None,
         live_limit_order_timeout_seconds: float | str | None = None,
         live_order_status_poll_seconds: float | str | None = None,
+        max_active_trading_sessions: int | str | None = None,
     ) -> AppConfig:
+        maximum = cls._value_or_env(
+            max_active_trading_sessions,
+            "MAX_ACTIVE_TRADING_SESSIONS",
+            "2",
+        )
+        if isinstance(maximum, str):
+            try:
+                maximum = int(maximum)
+            except ValueError as exc:
+                raise ValueError(
+                    "max_active_trading_sessions must be a positive integer"
+                ) from exc
+
         return cls(
             project_dir=cls._resolve_project_dir(project_dir),
             binance_api_key=cls._value_or_env(binance_api_key, "BINANCE_API_KEY", ""),
             binance_api_secret=cls._value_or_env(
-                binance_api_secret,
-                "BINANCE_API_SECRET",
-                "",
+                binance_api_secret, "BINANCE_API_SECRET", ""
             ),
             mock_initial_balance=float(
-                cls._value_or_env(
-                    mock_initial_balance,
-                    "MOCK_INITIAL_BALANCE",
-                    "100",
-                )
+                cls._value_or_env(mock_initial_balance, "MOCK_INITIAL_BALANCE", "100")
             ),
-            fee_bps=float(
-                cls._value_or_env(
-                    fee_bps,
-                    "FEE_BPS",
-                    "2",
-                )
-            ),
+            fee_bps=float(cls._value_or_env(fee_bps, "FEE_BPS", "2")),
             request_timeout_seconds=int(
                 cls._value_or_env(
-                    request_timeout_seconds,
-                    "REQUEST_TIMEOUT_SECONDS",
-                    "30",
+                    request_timeout_seconds, "REQUEST_TIMEOUT_SECONDS", "30"
                 )
             ),
             testnet=cls._parse_bool(
-                cls._value_or_env(
-                    testnet,
-                    "BINANCE_TESTNET",
-                    "false",
-                )
+                cls._value_or_env(testnet, "BINANCE_TESTNET", "false")
             ),
             live_prefer_limit_orders=cls._parse_bool(
                 cls._value_or_env(
-                    live_prefer_limit_orders,
-                    "LIVE_PREFER_LIMIT_ORDERS",
-                    "true",
+                    live_prefer_limit_orders, "LIVE_PREFER_LIMIT_ORDERS", "true"
                 )
             ),
             live_limit_order_timeout_seconds=float(
@@ -119,6 +120,7 @@ class AppConfig:
                     "0.5",
                 )
             ),
+            max_active_trading_sessions=maximum,
         )
 
     @staticmethod

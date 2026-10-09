@@ -7,14 +7,11 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..exchange.errors import (
-    OrderSubmissionUncertain,
-    RecoverableExchangeError,
-)
+from ..exchange.errors import OrderSubmissionUncertain, RecoverableExchangeError
 from ..models import Mode
 from ..utils import seconds_until_next_interval_boundary, utc_now_iso
+from .html_dashboard import TradingDashboard
 from .orchestrator import TradeOrchestrator
-from .terminal_dashboard import TradingDashboard
 
 logger = logging.getLogger(__name__)
 
@@ -63,31 +60,69 @@ class ActiveSessionHandle:
 
 
 class ActiveTradingSessionManager:
-    def __init__(self) -> None:
+    """Own live/mock sessions until their cancellation is confirmed.
+
+    Symbols are unique across both modes. Paused, failed, and stopping sessions
+    retain their slots because they may still own orders or positions.
+    """
+
+    def __init__(self, max_active_sessions: int = 2) -> None:
+        if (
+            isinstance(max_active_sessions, bool)
+            or not isinstance(max_active_sessions, int)
+            or max_active_sessions < 1
+        ):
+            raise ValueError("max_active_sessions must be a positive integer")
+
+        self._max_active_sessions = max_active_sessions
         self._lock = threading.RLock()
-        self._cancel_lock = threading.Lock()
-        self._active: ActiveSessionHandle | None = None
+        self._operation_lock = threading.Lock()
+        self._active: dict[str, ActiveSessionHandle] = {}
         self._dashboard = TradingDashboard()
 
     def start(
         self,
         mode: Mode,
+        symbol: str,
         orchestrator_factory: Callable[[], TradeOrchestrator],
     ) -> tuple[int, dict]:
-        with self._lock:
-            if self._active is not None:
+        if mode not in {Mode.MOCK, Mode.LIVE}:
+            raise ValueError("only mock and live sessions can be managed")
+
+        symbol = symbol.strip().upper()
+        if not symbol:
+            raise ValueError("symbol must be a non-empty string")
+
+        with self._operation_lock, self._lock:
+            if symbol in self._active:
                 return 409, {
                     "mode": mode.value,
                     "result": {
                         "message": (
-                            "there is currently an active trading session; "
-                            "cancel it before starting another"
+                            f"there is already an active trading session "
+                            f"for symbol {symbol}"
                         ),
-                        "active_session": self._active.summary(),
+                        "active_session": self._active[symbol].summary(),
+                    },
+                }
+
+            if len(self._active) >= self._max_active_sessions:
+                return 409, {
+                    "mode": mode.value,
+                    "result": {
+                        "message": (
+                            "maximum active trading sessions reached; "
+                            "cancel a session before starting another"
+                        ),
+                        "max_active_sessions": self._max_active_sessions,
+                        "active_sessions": [
+                            handle.summary() for handle in self._active.values()
+                        ],
                     },
                 }
 
             orchestrator = orchestrator_factory()
+
             metadata = orchestrator.session_metadata()
             metadata["requested_mode"] = mode.value
             metadata["exchange_req_max_retries"] = (
@@ -95,7 +130,6 @@ class ActiveTradingSessionManager:
             )
 
             is_suspended = bool(metadata["state"].get("trading_suspended", False))
-
             handle = ActiveSessionHandle(
                 mode=mode,
                 orchestrator=orchestrator,
@@ -127,17 +161,18 @@ class ActiveTradingSessionManager:
                 }
             )
 
-            self._active = handle
-            self._show_dashboard(handle, start=True)
+            self._active[symbol] = handle
+            self._show_dashboard(handle)
 
             try:
                 handle.thread.start()
             except Exception:
+                # Initialization may have observed an existing live position.
+                # Keep the reservation so explicit cancellation can reconcile it.
                 handle.status = "failed"
                 handle.end_reason = "thread_start_failed"
-                self._show_dashboard(handle, finish=True)
-                self._active = None
-                self._dashboard.clear_snapshot()
+                handle.last_error = "Could not start trading thread"
+                self._show_dashboard(handle)
                 raise
 
             return 200, {
@@ -148,102 +183,119 @@ class ActiveTradingSessionManager:
                 },
             }
 
-    def cancel(self) -> tuple[int, dict]:
-        """
-        Explicitly request order cancellation and position closure.
+    def cancel(self, symbol: str | None = None) -> tuple[int, dict]:
+        """Stop every selected loop before attempting any position closure."""
+        if symbol is not None:
+            symbol = symbol.strip().upper()
+            if not symbol:
+                raise ValueError("symbol must be a non-empty string")
 
-        This operation is deliberately separate from failure handling.
-        """
-        with self._cancel_lock:
+        with self._operation_lock:
             with self._lock:
-                handle = self._active
+                handles = [
+                    handle
+                    for active_symbol, handle in self._active.items()
+                    if symbol is None or active_symbol == symbol
+                ]
 
-                if handle is None:
+                if not handles:
+                    message = (
+                        "there is no active trading session"
+                        if symbol is None
+                        else f"there is no active trading session for symbol {symbol}"
+                    )
                     return 200, {
                         "mode": "cancel",
                         "result": {
-                            "message": "there is no active trading session",
-                            "active_session": None,
+                            "message": message,
+                            "symbol": symbol,
+                            "cancelled_sessions": [],
+                            "remaining_sessions": [],
                         },
                     }
 
-                handle.status = "stopping"
-                handle.stop_event.set()
-                handle.orchestrator.request_stop()
+                for handle in handles:
+                    handle.status = "stopping"
+                    handle.stop_event.set()
+                    handle.orchestrator.request_stop()
 
-            self._show_dashboard(handle)
+            for handle in handles:
+                self._show_dashboard(handle)
 
-            if handle.thread is not None:
-                handle.thread.join(timeout=_THREAD_JOIN_TIMEOUT_SECONDS)
+            # Give all loops a shared join deadline rather than waiting the full
+            # timeout separately for every session.
+            join_deadline = time.monotonic() + _THREAD_JOIN_TIMEOUT_SECONDS
+            for handle in handles:
+                if handle.thread is not None and handle.thread.is_alive():
+                    handle.thread.join(
+                        timeout=max(join_deadline - time.monotonic(), 0.0)
+                    )
 
-                if handle.thread.is_alive():
-                    return 503, {
-                        "mode": "cancel",
-                        "result": {
-                            "message": (
-                                "session is stopping; an exchange operation "
-                                "is still in progress. Retry cancel."
-                            ),
-                            "active_session": handle.summary(),
-                        },
+            cancelled_sessions = []
+            remaining_sessions = []
+
+            for handle in handles:
+                if handle.thread is not None and handle.thread.is_alive():
+                    handle.last_error = (
+                        "An exchange operation is still in progress. Retry cancel."
+                    )
+                    self._show_dashboard(handle)
+                    remaining_sessions.append(handle.summary())
+                    continue
+
+                try:
+                    cancel_result = handle.orchestrator.cancel_active_trades(
+                        reason="session_cancelled"
+                    )
+                    handle.orchestrator.session.append_event(
+                        {
+                            "ts": utc_now_iso(),
+                            "type": "session_cancel_completed",
+                            "session_id": handle.metadata["session_id"],
+                        }
+                    )
+                except Exception as exc:
+                    # One failed cancellation must not skip the other sessions.
+                    handle.last_error = str(exc)
+                    self._show_dashboard(handle)
+                    remaining_sessions.append(handle.summary())
+
+                    logger.exception(
+                        "Session cancellation incomplete session_id=%s",
+                        handle.metadata["session_id"],
+                    )
+                    continue
+
+                handle.status = "cancelled"
+                handle.end_reason = "cancelled"
+                handle.last_error = None
+
+                with self._lock:
+                    active_symbol = handle.orchestrator.symbol.strip().upper()
+                    if self._active.get(active_symbol) is handle:
+                        del self._active[active_symbol]
+                    self._dashboard.remove(handle.metadata["session_id"])
+
+                cancelled_sessions.append(
+                    {
+                        "session": handle.summary(),
+                        "cancel_result": cancel_result,
                     }
-
-            try:
-                cancel_result = handle.orchestrator.cancel_active_trades(
-                    reason="session_cancelled"
                 )
-            except (
-                RecoverableExchangeError,
-                OrderSubmissionUncertain,
-            ) as exc:
-                handle.last_error = str(exc)
-                self._show_dashboard(handle)
 
-                logger.warning(
-                    "Session cancellation incomplete session_id=%s error=%s",
-                    handle.metadata["session_id"],
-                    exc,
-                )
-                return 503, {
-                    "mode": "cancel",
-                    "result": {
-                        "message": (
-                            "could not confirm that orders and positions "
-                            "are closed; session remains reserved. Retry cancel."
-                        ),
-                        "active_session": handle.summary(),
-                    },
-                }
-            except Exception as exc:
-                handle.last_error = str(exc)
-                self._show_dashboard(handle)
-                raise
-
-            handle.status = "cancelled"
-            handle.end_reason = "cancelled"
-            handle.last_error = None
-
-            handle.orchestrator.session.append_event(
-                {
-                    "ts": utc_now_iso(),
-                    "type": "session_cancel_completed",
-                    "session_id": handle.metadata["session_id"],
-                }
-            )
-
-            with self._lock:
-                if self._active is handle:
-                    self._active = None
-
-            self._show_dashboard(handle, finish=True)
-
-            return 200, {
+            incomplete = bool(remaining_sessions)
+            return (503 if incomplete else 200), {
                 "mode": "cancel",
                 "result": {
-                    "message": "trading session cancelled",
-                    "cancel_result": cancel_result,
-                    "active_session": None,
-                    "ended_session": handle.summary(),
+                    "message": (
+                        "some trading sessions could not be fully cancelled; "
+                        "they remain reserved. Retry cancel."
+                        if incomplete
+                        else "trading sessions cancelled"
+                    ),
+                    "symbol": symbol,
+                    "cancelled_sessions": cancelled_sessions,
+                    "remaining_sessions": remaining_sessions,
                 },
             }
 
@@ -257,7 +309,6 @@ class ActiveTradingSessionManager:
 
         try:
             while not handle.stop_event.is_set():
-                # Capture the boundary before execution blocks.
                 next_tick_at = time.monotonic() + (
                     seconds_until_next_interval_boundary(handle.orchestrator.interval)
                     + _SESSION_TICK_GRACE_SECONDS
@@ -265,13 +316,11 @@ class ActiveTradingSessionManager:
 
                 self._poll_once(handle)
 
-                if handle.status in {"paused", "retrying"}:
-                    wait_seconds = _RECOVERY_POLL_SECONDS
-                else:
-                    wait_seconds = max(
-                        next_tick_at - time.monotonic(),
-                        0.0,
-                    )
+                wait_seconds = (
+                    _RECOVERY_POLL_SECONDS
+                    if handle.status in {"paused", "retrying"}
+                    else max(next_tick_at - time.monotonic(), 0.0)
+                )
 
                 if handle.stop_event.wait(timeout=wait_seconds):
                     break
@@ -300,13 +349,13 @@ class ActiveTradingSessionManager:
                         "session_id": handle.metadata["session_id"],
                         "reason": handle.end_reason,
                         "last_error": handle.last_error,
-                        "consecutive_failed_ticks": (handle.consecutive_failed_ticks),
+                        "consecutive_failed_ticks": handle.consecutive_failed_ticks,
                     }
                 )
             except Exception:
                 logger.exception("Failed to persist session stop event")
 
-            self._show_dashboard(handle, finish=True)
+            self._show_dashboard(handle)
 
             logger.info(
                 "Trading loop stopped: reason=%s. "
@@ -317,13 +366,13 @@ class ActiveTradingSessionManager:
 
     def _poll_once(self, handle: ActiveSessionHandle) -> None:
         try:
-            if handle.status == "paused":
-                tick = handle.orchestrator.observe_only()
-            else:
-                tick = handle.orchestrator.poll_once()
+            tick = (
+                handle.orchestrator.observe_only()
+                if handle.status == "paused"
+                else handle.orchestrator.poll_once()
+            )
 
         except OrderSubmissionUncertain as exc:
-            # Preserve the block even if cancellation was requested concurrently.
             handle.orchestrator.suspend_trading(
                 str(exc),
                 order_id=getattr(exc, "order_id", None),
@@ -360,7 +409,6 @@ class ActiveTradingSessionManager:
             handle.consecutive_failed_ticks += 1
             handle.last_error = str(exc)
 
-            # Connectivity recovery must not remove an execution-uncertainty block.
             if handle.status != "paused":
                 handle.status = "retrying"
 
@@ -377,7 +425,8 @@ class ActiveTradingSessionManager:
 
         if handle.consecutive_failed_ticks:
             logger.info(
-                "Exchange connection recovered after %s failed polls",
+                "Exchange connection recovered session_id=%s failed_polls=%s",
+                handle.metadata["session_id"],
                 handle.consecutive_failed_ticks,
             )
 
@@ -387,8 +436,6 @@ class ActiveTradingSessionManager:
         if not handle.stop_event.is_set():
             if handle.status == "paused" or tick["status"] == "paused":
                 handle.status = "paused"
-
-                # Successful observation is not successful reconciliation.
                 if handle.last_error is None:
                     handle.last_error = handle.orchestrator.session.get_state().get(
                         "suspension_reason"
@@ -399,48 +446,29 @@ class ActiveTradingSessionManager:
 
         self._show_dashboard(handle)
 
-    def _show_dashboard(
-        self,
-        handle: ActiveSessionHandle,
-        *,
-        start: bool = False,
-        finish: bool = False,
-    ) -> None:
+    def _show_dashboard(self, handle: ActiveSessionHandle) -> None:
         try:
             orchestrator = handle.orchestrator
             position = orchestrator.position
-
             snapshot = {
                 "session": handle.summary(),
                 "tick": handle.last_tick or {},
                 "position": position.to_dict() if position else None,
                 "quote_asset": orchestrator.rules.quote_asset,
-                "stop_loss_pct": getattr(
-                    orchestrator.strategy,
-                    "stop_loss_pct",
-                    None,
-                ),
+                "stop_loss_pct": getattr(orchestrator.strategy, "stop_loss_pct", None),
                 "take_profit_pct": getattr(
-                    orchestrator.strategy,
-                    "take_profit_pct",
-                    None,
+                    orchestrator.strategy, "take_profit_pct", None
                 ),
             }
 
-            if start:
-                self._dashboard.start(snapshot)
-            elif finish:
-                self._dashboard.stop(snapshot)
-            else:
-                self._dashboard.update(snapshot)
+            with self._lock:
+                symbol = orchestrator.symbol.strip().upper()
+                if self._active.get(symbol) is handle:
+                    self._dashboard.update(snapshot)
 
         except Exception:
-            # Trading must not depend on dashboard construction/rendering.
-            logger.warning(
-                "Could not update terminal dashboard",
-                exc_info=True,
-            )
+            logger.warning("Could not update HTML dashboard", exc_info=True)
 
     def render_dashboard_html(self, *, bg: str | None = None) -> str:
-        """Read the cached display without taking the session-operation lock."""
+        """Render cached snapshots without exchange/storage I/O."""
         return self._dashboard.render_html(bg=bg)
