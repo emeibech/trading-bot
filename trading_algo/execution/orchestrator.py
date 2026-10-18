@@ -30,6 +30,7 @@ from ..storage.candle_cache import CandleHistoryUnavailable, ClosedCandleCache
 from ..storage.session_store import SessionStore
 from ..strategies.base import Strategy
 from ..utils import interval_to_ms, normalize_interval, now_ms, utc_now_iso
+from .entry_policy import EntryPolicy
 from .paper_broker import PaperBroker
 
 _EPSILON = 1e-12
@@ -58,7 +59,9 @@ class TradeOrchestrator:
         adapter: ExchangeAdapter,
         leverage: int = 1,
         session_store: SessionStore | None = None,
+        entry_offset: float = 0.0,
     ) -> None:
+        self.entry_policy = EntryPolicy(entry_offset)
         self.config = config
         self.mode = mode
         self.market_type = market_type
@@ -87,7 +90,6 @@ class TradeOrchestrator:
         )
 
         state = self.session.get_state()
-
         self._trading_suspended = self.mode == Mode.LIVE and bool(
             state.get("trading_suspended", False)
         )
@@ -96,20 +98,29 @@ class TradeOrchestrator:
             self._active_limit_order = state.get("active_limit_order")
 
         self.position = Position.from_dict(state.get("position"))
-
         self.paper = None
 
         if self.mode == Mode.MOCK:
             self.paper = PaperBroker.from_state(
                 market_type=market_type,
-                balance_quote=state.get("balance_quote"),
+                balance_quote=state.get(
+                    "paper_cash_balance",
+                    state.get("balance_quote"),
+                ),
                 fee_bps=config.fee_bps,
                 position_dict=state.get("position"),
                 default_initial_balance=config.mock_initial_balance,
+                pending_entry=state.get("pending_entry"),
             )
+            self.position = self.paper.position
 
             if state.get("balance_quote") is None:
-                self.session.update_state(balance_quote=self.paper.cash_balance)
+                self.session.update_state(
+                    balance_quote=self.paper.cash_balance,
+                    paper_cash_balance=self.paper.cash_balance,
+                )
+
+        self.session.update_state(entry_offset=self.entry_policy.offset)
 
         if self.mode == Mode.LIVE:
             if self.market_type == MarketType.USDM_FUTURES:
@@ -202,6 +213,8 @@ class TradeOrchestrator:
         if self.mode != Mode.LIVE:
             return
 
+        # Stop any unfilled entry remainder before closing the filled position.
+        self._cancel_active_limit_order_locked(reason=reason)
         cancelled_orders = self.adapter.cancel_open_orders(self.symbol)
 
         if cancelled_orders:
@@ -238,6 +251,7 @@ class TradeOrchestrator:
                 "interval": self.interval,
                 "strategy_name": self.strategy.name,
                 "leverage": self.leverage,
+                "entry_offset": self.entry_policy.offset,
                 "state": described["state"],
             }
 
@@ -258,7 +272,14 @@ class TradeOrchestrator:
                 return self.observe_only()
 
             if self.mode == Mode.LIVE and self._active_limit_order is not None:
-                self._cancel_active_limit_order_locked(reason="reconcile_previous_tick")
+                if self._active_limit_order.get("policy") == "offset_entry":
+                    self._reconcile_offset_entry_locked(
+                        reason="scheduled_observation",
+                    )
+                else:
+                    self._cancel_active_limit_order_locked(
+                        reason="reconcile_previous_tick",
+                    )
 
             required_lookback = self.strategy.lookback_bars(self.interval)
             lookback = required_lookback if lookback_bars is None else lookback_bars
@@ -292,7 +313,6 @@ class TradeOrchestrator:
             except CandleHistoryUnavailable as exc:
                 error = str(exc)
 
-                # Avoid appending the same waiting event on every duplicate poll.
                 if getattr(self, "_last_history_error", None) != error:
                     self.session.append_event(
                         {
@@ -305,12 +325,11 @@ class TradeOrchestrator:
                     )
                     self._last_history_error = error
 
-                state = self.session.get_state()
                 result = self._tick_result(
                     status="waiting_for_history",
                     row=None,
                     decision=None,
-                    balance=state.get("balance_quote"),
+                    balance=self.session.get_state().get("balance_quote"),
                 )
                 result["error"] = error
                 return result
@@ -325,8 +344,9 @@ class TradeOrchestrator:
                     balance=None,
                 )
 
-            # Strategy configuration is fixed for this orchestrator's lifetime.
-            # Reuse preparation on duplicate polls of the same closed window.
+            if self.mode == Mode.MOCK and self.paper:
+                self._process_paper_pending_entry_locked(candles)
+
             prepared_key = (
                 id(self.strategy),
                 int(candles.iloc[0]["open_time"]),
@@ -358,19 +378,23 @@ class TradeOrchestrator:
             last_processed = state.get("last_processed_open_time")
 
             if last_processed is not None and int(last_processed) >= last_open_time:
-                balance = self._current_balance(float(row["close"]))
-
                 return self._tick_result(
                     status="no_new_candle",
                     row=row,
                     decision=decision,
-                    balance=balance,
+                    balance=self._current_balance(float(row["close"])),
                 )
 
             for action in decision.actions:
                 self._execute_action(action, row)
 
             balance = self._current_balance(float(row["close"]))
+            paper_state = {}
+            if self.paper is not None:
+                paper_state = {
+                    "paper_cash_balance": self.paper.cash_balance,
+                    "pending_entry": self.paper.pending_entry,
+                }
 
             self.session.update_state(
                 last_processed_open_time=last_open_time,
@@ -382,6 +406,7 @@ class TradeOrchestrator:
                     "retained_bars": len(candles),
                     "requested_bars": lookback,
                 },
+                **paper_state,
             )
 
             self.session.append_event(
@@ -393,6 +418,7 @@ class TradeOrchestrator:
                     "interval": self.interval,
                     "market_type": self.market_type.value,
                     "leverage": self.leverage,
+                    "entry_offset": self.entry_policy.offset,
                     "open_time": int(row["open_time"]),
                     "close_time": int(row["close_time"]),
                     "close_price": float(row["close"]),
@@ -416,7 +442,11 @@ class TradeOrchestrator:
         self._stop_requested.set()
 
         with self._lock:
-            canceled_order = self._cancel_active_limit_order_locked(reason=reason)
+            if self.mode == Mode.MOCK and self.paper:
+                canceled_order = self.paper.cancel_pending_entry()
+                self.session.update_state(pending_entry=None)
+            else:
+                canceled_order = self._cancel_active_limit_order_locked(reason=reason)
 
             if self.mode == Mode.LIVE:
                 self._prepare_live_reduce_only_exit_locked(reason=reason)
@@ -443,7 +473,6 @@ class TradeOrchestrator:
 
             if self.mode == Mode.LIVE:
                 remaining_orders = self.adapter.get_open_orders(self.symbol)
-
                 if remaining_orders:
                     raise RecoverableExchangeError(
                         "Cannot complete cancellation: "
@@ -463,7 +492,6 @@ class TradeOrchestrator:
                     **result,
                 }
             )
-
             return result
 
     def run_once(
@@ -508,10 +536,12 @@ class TradeOrchestrator:
             return
 
         balance = self.adapter.get_quote_balance(self.rules.quote_asset)
-        live_position = self.adapter.get_position(self.symbol)
         previous_position = self.position.to_dict() if self.position else None
 
-        self.position = live_position
+        # Spot has balances rather than a position endpoint. Session-owned
+        # positions are maintained from confirmed executions instead.
+        if self.market_type != MarketType.SPOT:
+            self.position = self.adapter.get_position(self.symbol)
 
         self.session.update_state(
             balance_quote=balance,
@@ -579,6 +609,87 @@ class TradeOrchestrator:
             "balance_quote": balance,
         }
 
+    def _persist_paper_state_locked(self, mark_price: float) -> None:
+        if self.paper is None:
+            return
+
+        self.position = self.paper.position
+        self.session.update_state(
+            balance_quote=self.paper.equity(mark_price),
+            paper_cash_balance=self.paper.cash_balance,
+            position=self.position.to_dict() if self.position else None,
+            pending_entry=self.paper.pending_entry,
+        )
+
+    def _process_paper_pending_entry_locked(
+        self,
+        candles: pd.DataFrame,
+    ) -> None:
+        if self.paper is None or self.paper.pending_entry is None:
+            return
+
+        submitted_at = int(self.paper.pending_entry["submitted_at"])
+        eligible = candles.loc[candles["open_time"] > submitted_at]
+
+        if eligible.empty:
+            return
+
+        # Do not silently skip possible fills after an outage exceeding the
+        # retained strategy window.
+        first_expected_open = submitted_at + 1
+        if int(eligible.iloc[0]["open_time"]) > first_expected_open:
+            missing = self.adapter.get_historical_klines(
+                symbol=self.symbol,
+                interval=self.interval,
+                start_time=first_expected_open,
+                end_time=int(eligible.iloc[0]["open_time"]) - 1,
+            )
+            eligible = (
+                pd.concat([missing, eligible], ignore_index=True)
+                .drop_duplicates(subset=["open_time"])
+                .sort_values("open_time")
+                .reset_index(drop=True)
+            )
+
+        expected_open = first_expected_open
+        step_ms = interval_to_ms(self.interval)
+
+        for candle in eligible.to_dict(orient="records"):
+            if int(candle["open_time"]) != expected_open:
+                raise RecoverableExchangeError(
+                    "Cannot resolve pending paper entry: "
+                    f"missing candle at open_time={expected_open}"
+                )
+
+            fill = self.paper.fill_pending_entry(candle)
+            if fill is not None:
+                self._persist_paper_state_locked(float(candle["close"]))
+                metadata = fill["order"]["metadata"]
+
+                self.session.append_event(
+                    {
+                        "ts": utc_now_iso(),
+                        "type": "entry",
+                        "symbol": self.symbol,
+                        "market_type": self.market_type.value,
+                        "side": fill["order"]["side"],
+                        "qty": fill["qty"],
+                        "entry_price": fill["entry_price"],
+                        "entry_time": fill["entry_time"],
+                        "fee": fill["fee"],
+                        "reason": metadata["reason"],
+                        "signal_time": metadata["timestamp"],
+                        "reference_price": metadata["close_price"],
+                        "entry_offset": self.entry_policy.offset,
+                        "execution_policy": "mock_offset_limit",
+                        "position": fill["position"],
+                        "balance_quote": self.paper.equity(float(candle["close"])),
+                    }
+                )
+                return
+
+            expected_open += step_ms
+
     def _current_balance(self, mark_price: float) -> float:
         if self.mode == Mode.MOCK and self.paper:
             return self.paper.equity(mark_price)
@@ -630,9 +741,12 @@ class TradeOrchestrator:
         action: StrategyAction,
         row: pd.Series,
     ) -> None:
-        price = float(row["close"])
+        if self._stop_requested.is_set():
+            return
 
-        expires_at_ms = int(row["close_time"]) + 1 + interval_to_ms(self.interval)
+        price = float(row["close"])
+        timestamp = int(row["close_time"])
+        expires_at_ms = timestamp + 1 + interval_to_ms(self.interval)
 
         event_base = {
             "ts": utc_now_iso(),
@@ -641,28 +755,75 @@ class TradeOrchestrator:
             "interval": self.interval,
             "market_type": self.market_type.value,
             "leverage": self.leverage,
+            "entry_offset": self.entry_policy.offset,
             "action": action.kind.value,
             "reason": action.reason,
             "signal": action.signal.value,
             "candle_open_time": int(row["open_time"]),
-            "candle_close_time": int(row["close_time"]),
+            "candle_close_time": timestamp,
             "price": price,
             "momentum": action.momentum,
             "buy_level": action.buy_level,
             "sell_level": action.sell_level,
         }
 
-        if self._stop_requested.is_set():
-            return
-
-        if self.mode == Mode.LIVE and action.kind in {
+        is_entry = action.kind in {
             ActionKind.ENTER_LONG,
             ActionKind.ENTER_SHORT,
-        }:
-            self._sync_live_state_from_exchange(
-                reason="pre_entry",
-                emit_event=False,
-            )
+        }
+        is_exit = action.kind in {
+            ActionKind.EXIT_LONG,
+            ActionKind.EXIT_SHORT,
+        }
+
+        if not is_entry and not is_exit:
+            return
+
+        side = (
+            PositionSide.LONG
+            if action.kind in {ActionKind.ENTER_LONG, ActionKind.EXIT_LONG}
+            else PositionSide.SHORT
+        )
+
+        if is_entry:
+            if self.mode == Mode.LIVE:
+                pending = self._active_limit_order
+                if (
+                    pending is not None
+                    and pending.get("policy") == "offset_entry"
+                    and pending.get("signal_time") == action.timestamp
+                    and pending.get("action") == action.kind.value
+                ):
+                    return
+
+                self._cancel_active_limit_order_locked(
+                    reason="new_entry_signal",
+                )
+                self._sync_live_state_from_exchange(
+                    reason="pre_entry",
+                    emit_event=False,
+                )
+
+            elif self.paper is not None:
+                pending = self.paper.pending_entry
+                if (
+                    pending is not None
+                    and pending["metadata"]["timestamp"] == action.timestamp
+                    and pending["metadata"]["kind"] == action.kind.value
+                ):
+                    return
+
+                cancelled = self.paper.cancel_pending_entry()
+                if cancelled is not None:
+                    self._persist_paper_state_locked(price)
+                    self.session.append_event(
+                        {
+                            **event_base,
+                            "type": "pending_entry_cancelled",
+                            "cancellation_reason": "new_entry_signal",
+                            "order": cancelled,
+                        }
+                    )
 
             if self.position is not None:
                 self.session.append_event(
@@ -675,85 +836,7 @@ class TradeOrchestrator:
                 )
                 return
 
-        if action.kind == ActionKind.ENTER_LONG:
-            qty = self._compute_entry_qty(price)
-
-            if qty <= 0:
-                self.session.append_event(
-                    {
-                        **event_base,
-                        "type": "ignored",
-                        "message": "entry_qty_computed_as_zero",
-                    }
-                )
-                return
-
-            if self.mode == Mode.MOCK and self.paper:
-                position, fee = self.paper.open_position(
-                    self.symbol,
-                    PositionSide.LONG,
-                    qty,
-                    price,
-                    int(row["close_time"]),
-                )
-                self.position = position
-
-                self.session.append_event(
-                    {
-                        **event_base,
-                        "type": "entry",
-                        "side": "long",
-                        "qty": qty,
-                        "entry_price": price,
-                        "fee": fee,
-                        "execution_policy": "mock_immediate",
-                        "position": self.position.to_dict(),
-                        "balance_quote": self.paper.equity(price),
-                    }
-                )
-                return
-
-            if self.mode == Mode.LIVE:
-                execution = self._execute_live_order(
-                    side="BUY",
-                    quantity=qty,
-                    fallback_price=price,
-                    reduce_only=False,
-                    expires_at_ms=expires_at_ms,
-                )
-                executed_qty = execution["executed_qty"]
-
-                if executed_qty <= _EPSILON:
-                    self.session.append_event(
-                        {
-                            **event_base,
-                            "type": "ignored",
-                            "message": "entry_not_filled",
-                            "execution": execution,
-                        }
-                    )
-                    return
-
-                self._sync_live_state_from_exchange(reason="post_enter_long")
-
-                self.session.append_event(
-                    {
-                        **event_base,
-                        "type": "entry",
-                        "side": "long",
-                        "qty": executed_qty,
-                        "entry_price": execution["avg_price"] or price,
-                        "execution": execution,
-                        "position": (
-                            self.position.to_dict() if self.position else None
-                        ),
-                        "balance_quote": self.session.get_state().get("balance_quote"),
-                    }
-                )
-                return
-
-        if action.kind == ActionKind.ENTER_SHORT:
-            if self.market_type == MarketType.SPOT:
+            if side == PositionSide.SHORT and self.market_type == MarketType.SPOT:
                 self.session.append_event(
                     {
                         **event_base,
@@ -763,7 +846,16 @@ class TradeOrchestrator:
                 )
                 return
 
-            qty = self._compute_entry_qty(price)
+            entry_price = (
+                self.entry_policy.limit_price(
+                    action.close_price,
+                    side,
+                    self.rules.tick_size,
+                )
+                if self.entry_policy.offset
+                else price
+            )
+            qty = self._compute_entry_qty(entry_price)
 
             if qty <= 0:
                 self.session.append_event(
@@ -771,38 +863,70 @@ class TradeOrchestrator:
                         **event_base,
                         "type": "ignored",
                         "message": "entry_qty_computed_as_zero",
+                        "entry_price": entry_price,
                     }
                 )
                 return
 
             if self.mode == Mode.MOCK and self.paper:
+                if self.entry_policy.offset:
+                    order = self.paper.submit_entry_limit(
+                        symbol=self.symbol,
+                        side=side,
+                        qty=qty,
+                        price=entry_price,
+                        submitted_at=timestamp,
+                        metadata=action.to_dict(),
+                    )
+                    self._persist_paper_state_locked(price)
+                    self.session.append_event(
+                        {
+                            **event_base,
+                            "type": "entry_limit_submitted",
+                            "execution_policy": "mock_offset_limit",
+                            "order": order,
+                        }
+                    )
+                    return
+
                 position, fee = self.paper.open_position(
                     self.symbol,
-                    PositionSide.SHORT,
+                    side,
                     qty,
                     price,
-                    int(row["close_time"]),
+                    timestamp,
                 )
                 self.position = position
+                self._persist_paper_state_locked(price)
 
                 self.session.append_event(
                     {
                         **event_base,
                         "type": "entry",
-                        "side": "short",
+                        "side": side.value,
                         "qty": qty,
                         "entry_price": price,
                         "fee": fee,
                         "execution_policy": "mock_immediate",
-                        "position": self.position.to_dict(),
+                        "position": position.to_dict(),
                         "balance_quote": self.paper.equity(price),
                     }
                 )
                 return
 
             if self.mode == Mode.LIVE:
+                if self.entry_policy.offset:
+                    self._submit_offset_entry_locked(
+                        action=action,
+                        side=side,
+                        quantity=qty,
+                        limit_price=entry_price,
+                        event_base=event_base,
+                    )
+                    return
+
                 execution = self._execute_live_order(
-                    side="SELL",
+                    side="BUY" if side == PositionSide.LONG else "SELL",
                     quantity=qty,
                     fallback_price=price,
                     reduce_only=False,
@@ -821,223 +945,394 @@ class TradeOrchestrator:
                     )
                     return
 
-                self._sync_live_state_from_exchange(reason="post_enter_short")
+                fill_price = execution["avg_price"] or price
 
+                if self.market_type == MarketType.SPOT:
+                    self.position = Position(
+                        side=side,
+                        qty=executed_qty,
+                        entry_price=fill_price,
+                        entry_time=now_ms(),
+                        symbol=self.symbol,
+                        market_type=self.market_type,
+                    )
+
+                self._sync_live_state_from_exchange(
+                    reason=f"post_enter_{side.value}",
+                )
                 self.session.append_event(
                     {
                         **event_base,
                         "type": "entry",
-                        "side": "short",
+                        "side": side.value,
                         "qty": executed_qty,
-                        "entry_price": execution["avg_price"] or price,
+                        "entry_price": fill_price,
                         "execution": execution,
-                        "position": (
-                            self.position.to_dict() if self.position else None
-                        ),
+                        "position": self.position.to_dict() if self.position else None,
                         "balance_quote": self.session.get_state().get("balance_quote"),
                     }
                 )
                 return
 
-        if action.kind == ActionKind.EXIT_LONG:
-            if self.position is None or self.position.side != PositionSide.LONG:
+        if self.position is None or self.position.side != side:
+            self.session.append_event(
+                {
+                    **event_base,
+                    "type": "ignored",
+                    "message": f"no_{side.value}_position_to_exit",
+                }
+            )
+            return
+
+        if self.mode == Mode.MOCK and self.paper:
+            qty = self.position.qty
+            realized_pnl, fee = self.paper.close_position(price, timestamp)
+            self.position = None
+            self._persist_paper_state_locked(price)
+
+            self.session.append_event(
+                {
+                    **event_base,
+                    "type": "exit",
+                    "side": side.value,
+                    "qty": qty,
+                    "exit_price": price,
+                    "fee": fee,
+                    "realized_pnl": realized_pnl,
+                    "execution_policy": "mock_immediate",
+                    "balance_quote": self.paper.equity(price),
+                }
+            )
+            return
+
+        if self.mode == Mode.LIVE:
+            self._prepare_live_reduce_only_exit_locked(
+                reason=f"{action.reason}_exit_{side.value}",
+            )
+
+            if self.position is None or self.position.side != side:
                 self.session.append_event(
                     {
                         **event_base,
                         "type": "ignored",
-                        "message": "no_long_position_to_exit",
+                        "message": f"no_{side.value}_position_to_exit_after_resync",
                     }
                 )
                 return
 
             current_position = self.position
-            qty = current_position.qty
+            execution = self._execute_live_order(
+                side="SELL" if side == PositionSide.LONG else "BUY",
+                quantity=current_position.qty,
+                fallback_price=price,
+                reduce_only=self.market_type != MarketType.SPOT,
+                expires_at_ms=expires_at_ms,
+                force_market=action.reason == "stop_loss",
+            )
+            executed_qty = execution["executed_qty"]
 
-            if self.mode == Mode.MOCK and self.paper:
-                realized_pnl, fee = self.paper.close_position(
-                    price,
-                    int(row["close_time"]),
-                )
-                self.position = None
-
-                self.session.append_event(
-                    {
-                        **event_base,
-                        "type": "exit",
-                        "side": "long",
-                        "qty": qty,
-                        "exit_price": price,
-                        "fee": fee,
-                        "realized_pnl": realized_pnl,
-                        "execution_policy": "mock_immediate",
-                        "balance_quote": self.paper.equity(price),
-                    }
-                )
-                return
-
-            if self.mode == Mode.LIVE:
-                self._prepare_live_reduce_only_exit_locked(
-                    reason=f"{action.reason}_exit_long"
-                )
-
-                if self.position is None or self.position.side != PositionSide.LONG:
-                    self.session.append_event(
-                        {
-                            **event_base,
-                            "type": "ignored",
-                            "message": "no_long_position_to_exit_after_resync",
-                        }
-                    )
-                    return
-
-                current_position = self.position
-                qty = current_position.qty
-
-                execution = self._execute_live_order(
-                    side="SELL",
-                    quantity=qty,
-                    fallback_price=price,
-                    reduce_only=self.market_type != MarketType.SPOT,
-                    expires_at_ms=expires_at_ms,
-                    force_market=action.reason == "stop_loss",
-                )
-                executed_qty = execution["executed_qty"]
-
-                if executed_qty <= _EPSILON:
-                    self.session.append_event(
-                        {
-                            **event_base,
-                            "type": "ignored",
-                            "message": "exit_not_filled",
-                            "execution": execution,
-                            "position": self.position.to_dict(),
-                        }
-                    )
-                    return
-
-                fill_price = execution["avg_price"] or price
-                realized_pnl = (
-                    fill_price - current_position.entry_price
-                ) * executed_qty
-
-                self._sync_live_state_from_exchange(reason="post_exit_long")
-
-                self.session.append_event(
-                    {
-                        **event_base,
-                        "type": "exit",
-                        "side": "long",
-                        "qty": executed_qty,
-                        "exit_price": fill_price,
-                        "realized_pnl": realized_pnl,
-                        "execution": execution,
-                        "remaining_position": (
-                            self.position.to_dict() if self.position else None
-                        ),
-                        "balance_quote": self.session.get_state().get("balance_quote"),
-                    }
-                )
-                return
-
-        if action.kind == ActionKind.EXIT_SHORT:
-            if self.position is None or self.position.side != PositionSide.SHORT:
+            if executed_qty <= _EPSILON:
                 self.session.append_event(
                     {
                         **event_base,
                         "type": "ignored",
-                        "message": "no_short_position_to_exit",
-                    }
-                )
-                return
-
-            current_position = self.position
-            qty = current_position.qty
-
-            if self.mode == Mode.MOCK and self.paper:
-                realized_pnl, fee = self.paper.close_position(
-                    price,
-                    int(row["close_time"]),
-                )
-                self.position = None
-
-                self.session.append_event(
-                    {
-                        **event_base,
-                        "type": "exit",
-                        "side": "short",
-                        "qty": qty,
-                        "exit_price": price,
-                        "fee": fee,
-                        "realized_pnl": realized_pnl,
-                        "execution_policy": "mock_immediate",
-                        "balance_quote": self.paper.equity(price),
-                    }
-                )
-                return
-
-            if self.mode == Mode.LIVE:
-                self._prepare_live_reduce_only_exit_locked(
-                    reason=f"{action.reason}_exit_short"
-                )
-
-                if self.position is None or self.position.side != PositionSide.SHORT:
-                    self.session.append_event(
-                        {
-                            **event_base,
-                            "type": "ignored",
-                            "message": "no_short_position_to_exit_after_resync",
-                        }
-                    )
-                    return
-
-                current_position = self.position
-                qty = current_position.qty
-
-                execution = self._execute_live_order(
-                    side="BUY",
-                    quantity=qty,
-                    fallback_price=price,
-                    reduce_only=True,
-                    expires_at_ms=expires_at_ms,
-                    force_market=action.reason == "stop_loss",
-                )
-                executed_qty = execution["executed_qty"]
-
-                if executed_qty <= _EPSILON:
-                    self.session.append_event(
-                        {
-                            **event_base,
-                            "type": "ignored",
-                            "message": "exit_not_filled",
-                            "execution": execution,
-                            "position": self.position.to_dict(),
-                        }
-                    )
-                    return
-
-                fill_price = execution["avg_price"] or price
-                realized_pnl = (
-                    current_position.entry_price - fill_price
-                ) * executed_qty
-
-                self._sync_live_state_from_exchange(reason="post_exit_short")
-
-                self.session.append_event(
-                    {
-                        **event_base,
-                        "type": "exit",
-                        "side": "short",
-                        "qty": executed_qty,
-                        "exit_price": fill_price,
-                        "realized_pnl": realized_pnl,
+                        "message": "exit_not_filled",
                         "execution": execution,
-                        "remaining_position": (
-                            self.position.to_dict() if self.position else None
-                        ),
-                        "balance_quote": self.session.get_state().get("balance_quote"),
+                        "position": self.position.to_dict(),
                     }
                 )
                 return
+
+            fill_price = execution["avg_price"] or price
+            direction = 1 if side == PositionSide.LONG else -1
+            realized_pnl = (
+                direction * (fill_price - current_position.entry_price) * executed_qty
+            )
+
+            self._apply_spot_exit_locked(executed_qty)
+            self._sync_live_state_from_exchange(
+                reason=f"post_exit_{side.value}",
+            )
+
+            self.session.append_event(
+                {
+                    **event_base,
+                    "type": "exit",
+                    "side": side.value,
+                    "qty": executed_qty,
+                    "exit_price": fill_price,
+                    "realized_pnl": realized_pnl,
+                    "execution": execution,
+                    "remaining_position": (
+                        self.position.to_dict() if self.position else None
+                    ),
+                    "balance_quote": self.session.get_state().get("balance_quote"),
+                }
+            )
+
+    def _submit_offset_entry_locked(
+        self,
+        *,
+        action: StrategyAction,
+        side: PositionSide,
+        quantity: float,
+        limit_price: float,
+        event_base: dict[str, Any],
+    ) -> None:
+        if self._active_limit_order is not None:
+            raise RecoverableExchangeError(
+                "Cannot submit while a previous limit order remains unresolved"
+            )
+
+        if self._stop_requested.is_set():
+            return
+
+        # GTC, not post-only: an already-marketable limit may fill immediately,
+        # but can never execute at a worse price than its fixed limit.
+        placement = self.adapter.place_limit_order(
+            self.symbol,
+            "BUY" if side == PositionSide.LONG else "SELL",
+            quantity,
+            limit_price,
+            reduce_only=False,
+            post_only=False,
+        )
+
+        try:
+            order_id = int(placement["orderId"])
+            if order_id <= 0:
+                raise ValueError("non-positive order ID")
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise OrderSubmissionUncertain(
+                "Offset limit placement has no valid order ID; "
+                "reconcile before resuming"
+            ) from exc
+
+        self._set_active_limit_order(
+            {
+                "policy": "offset_entry",
+                "order_id": order_id,
+                "side": "BUY" if side == PositionSide.LONG else "SELL",
+                "quantity": quantity,
+                "reduce_only": False,
+                "price": limit_price,
+                "entry_offset": self.entry_policy.offset,
+                "reference_price": action.close_price,
+                "signal_time": action.timestamp,
+                "action": action.kind.value,
+                "reason": action.reason,
+                "accounted_qty": 0.0,
+                "accounted_notional": 0.0,
+                "placement": placement,
+            }
+        )
+
+        self.session.append_event(
+            {
+                **event_base,
+                "type": "entry_limit_submitted",
+                "execution_policy": "offset_limit_gtc",
+                "order_id": order_id,
+                "side": side.value,
+                "quantity": quantity,
+                "limit_price": limit_price,
+                "reference_price": action.close_price,
+                "placement": placement,
+            }
+        )
+
+        # Placement itself may already have filled. Querying also avoids treating
+        # a submission acknowledgement as proof that the order is still resting.
+        self._reconcile_offset_entry_locked(reason="post_submission")
+
+    def _reconcile_offset_entry_locked(
+        self,
+        *,
+        reason: str,
+        cancel: bool = False,
+    ) -> dict[str, Any] | None:
+        pending = self._active_limit_order
+        if pending is None or pending.get("policy") != "offset_entry":
+            return None
+
+        order = dict(pending)
+        order_id = int(order["order_id"])
+        state = self.adapter.get_order(self.symbol, order_id)
+        cancel_response = None
+
+        if cancel:
+            state, cancel_response = self._settle_limit_order_locked(
+                order_id,
+                known_state=state,
+            )
+
+        status = str(state.get("status", "")).upper()
+        if status not in self._TERMINAL_ORDER_STATUSES | {
+            "NEW",
+            "PARTIALLY_FILLED",
+            "PENDING_CANCEL",
+        }:
+            raise OrderSubmissionUncertain(
+                f"Offset entry {order_id} has an unknown status: {status or 'UNKNOWN'}"
+            )
+
+        try:
+            executed_qty = float(state["executedQty"])
+            accounted_qty = float(order.get("accounted_qty", 0.0))
+            requested_qty = float(order["quantity"])
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise OrderSubmissionUncertain(
+                f"Offset entry {order_id} has an invalid executed quantity"
+            ) from exc
+
+        if (
+            not math.isfinite(executed_qty)
+            or executed_qty < 0
+            or executed_qty + _EPSILON < accounted_qty
+            or executed_qty > requested_qty + _EPSILON
+        ):
+            raise OrderSubmissionUncertain(
+                f"Offset entry {order_id} reports inconsistent execution quantities"
+            )
+
+        delta_qty = max(executed_qty - accounted_qty, 0.0)
+        avg_price = None
+        cumulative_notional = float(order.get("accounted_notional", 0.0))
+        delta_price = None
+
+        if executed_qty > _EPSILON:
+            avg_price = self.adapter.parse_fill_price(
+                state,
+                float(order["price"]),
+            )
+            if not math.isfinite(avg_price) or avg_price <= 0:
+                raise OrderSubmissionUncertain(
+                    f"Offset entry {order_id} has an invalid fill price"
+                )
+
+            cumulative_notional = executed_qty * avg_price
+            if delta_qty > _EPSILON:
+                delta_notional = cumulative_notional - float(
+                    order.get("accounted_notional", 0.0)
+                )
+                delta_price = delta_notional / delta_qty
+
+                if not math.isfinite(delta_price) or delta_price <= 0:
+                    raise OrderSubmissionUncertain(
+                        f"Offset entry {order_id} reports inconsistent fill value"
+                    )
+
+        if self.market_type == MarketType.SPOT and delta_qty > _EPSILON:
+            if self.position is not None and self.position.side != PositionSide.LONG:
+                raise OrderSubmissionUncertain(
+                    "A spot entry conflicts with the session position"
+                )
+
+            existing_qty = self.position.qty if self.position else 0.0
+            existing_value = (
+                self.position.qty * self.position.entry_price if self.position else 0.0
+            )
+            new_qty = existing_qty + delta_qty
+            entry_time = (
+                self.position.entry_time
+                if self.position
+                else int(state.get("updateTime") or state.get("time") or now_ms())
+            )
+
+            self.position = Position(
+                side=PositionSide.LONG,
+                qty=new_qty,
+                entry_price=(existing_value + delta_qty * float(delta_price)) / new_qty,
+                entry_time=entry_time,
+                symbol=self.symbol,
+                market_type=self.market_type,
+            )
+
+        # Update in-memory accounting before any I/O that could fail. A later
+        # poll must not apply the same spot execution twice.
+        order["accounted_qty"] = executed_qty
+        order["accounted_notional"] = cumulative_notional
+        order["last_status"] = status
+        self._active_limit_order = order
+
+        self.session.update_state(
+            active_limit_order=order,
+            position=self.position.to_dict() if self.position else None,
+        )
+        self._sync_live_state_from_exchange(
+            reason=f"{reason}_position_sync",
+            emit_event=False,
+        )
+
+        terminal = status in self._TERMINAL_ORDER_STATUSES
+        event = {
+            "ts": utc_now_iso(),
+            "type": (
+                "pending_limit_order_reconciled" if cancel else "entry_limit_status"
+            ),
+            "reason": reason,
+            "symbol": self.symbol,
+            "order_id": order_id,
+            "side": order["side"],
+            "requested_qty": requested_qty,
+            "executed_qty": executed_qty,
+            "newly_executed_qty": delta_qty,
+            "avg_price": avg_price,
+            "price": order["price"],
+            "reduce_only": False,
+            "status": status,
+            "cancel_response": cancel_response,
+            "final_state": state if terminal else None,
+        }
+
+        if delta_qty > _EPSILON:
+            self.session.append_event(
+                {
+                    **event,
+                    "type": "entry",
+                    "side": (
+                        PositionSide.LONG.value
+                        if order["side"] == "BUY"
+                        else PositionSide.SHORT.value
+                    ),
+                    "qty": delta_qty,
+                    "entry_price": delta_price,
+                    "entry_reason": order["reason"],
+                    "entry_offset": order["entry_offset"],
+                    "signal_time": order["signal_time"],
+                    "reference_price": order["reference_price"],
+                    "execution_policy": "offset_limit_gtc",
+                    "position": self.position.to_dict() if self.position else None,
+                    "balance_quote": self.session.get_state().get("balance_quote"),
+                }
+            )
+
+        if terminal:
+            self._set_active_limit_order(None)
+
+        if cancel or terminal:
+            self.session.append_event(event)
+
+        return event
+
+    def _apply_spot_exit_locked(self, executed_qty: float) -> None:
+        if self.market_type != MarketType.SPOT or self.position is None:
+            return
+
+        remaining = self.position.qty - executed_qty
+        if remaining < -_EPSILON:
+            raise OrderSubmissionUncertain(
+                "Spot exit reports more execution than the session position"
+            )
+
+        if remaining <= _EPSILON:
+            self.position = None
+        else:
+            self.position.qty = remaining
+
+        self.session.update_state(
+            position=self.position.to_dict() if self.position else None,
+        )
 
     def _execute_live_order(
         self,
@@ -1567,6 +1862,12 @@ class TradeOrchestrator:
         if self.mode != Mode.LIVE or self._active_limit_order is None:
             return None
 
+        if self._active_limit_order.get("policy") == "offset_entry":
+            return self._reconcile_offset_entry_locked(
+                reason=reason,
+                cancel=True,
+            )
+
         order = dict(self._active_limit_order)
         order_id = int(order["order_id"])
 
@@ -1601,7 +1902,6 @@ class TradeOrchestrator:
 
         self.session.append_event(event)
         self._set_active_limit_order(None)
-
         return event
 
     def _close_position_immediately_locked(
@@ -1624,16 +1924,11 @@ class TradeOrchestrator:
                 now_ms(),
             )
             self.position = None
-            balance = self.paper.equity(exit_price)
-
-            self.session.update_state(
-                balance_quote=balance,
-                position=None,
-            )
+            self._persist_paper_state_locked(exit_price)
 
             return {
                 "exit_price": exit_price,
-                "balance_quote": balance,
+                "balance_quote": self.paper.equity(exit_price),
                 "realized_pnl": realized_pnl,
                 "fee": fee,
                 "execution": {
@@ -1654,7 +1949,6 @@ class TradeOrchestrator:
                     balance_quote=balance,
                     position=None,
                 )
-
                 return {
                     "exit_price": exit_price,
                     "balance_quote": balance,
@@ -1679,12 +1973,12 @@ class TradeOrchestrator:
 
             executed_qty = execution["executed_qty"]
             fill_price = execution["avg_price"] or exit_price
+            direction = 1 if position.side == PositionSide.LONG else -1
+            realized_pnl = (
+                direction * (fill_price - position.entry_price) * executed_qty
+            )
 
-            if position.side == PositionSide.LONG:
-                realized_pnl = (fill_price - position.entry_price) * executed_qty
-            else:
-                realized_pnl = (position.entry_price - fill_price) * executed_qty
-
+            self._apply_spot_exit_locked(executed_qty)
             self._sync_live_state_from_exchange(reason="post_immediate_close")
 
             return {

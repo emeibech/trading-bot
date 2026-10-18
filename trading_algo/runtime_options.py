@@ -7,6 +7,7 @@ from math import isfinite
 from typing import Any
 
 from .backtesting.date_range import BacktestDateRange, BacktestInterval
+from .execution.entry_policy import validate_entry_offset
 from .models import MarketType, SizeMode, SizingSpec
 from .strategies.base import Strategy
 from .strategies.bollinger_rsi import BollingerRsiStrategy
@@ -43,6 +44,7 @@ _RESERVED_TOP_LEVEL_KEYS = {
     "interval",
     "market_type",
     "exchange_req_max_retries",
+    "entry_offset",
 }
 
 
@@ -97,6 +99,7 @@ class RunOptions:
     market_type: MarketType
     backtest_interval: BacktestInterval | None = None
     exchange_req_max_retries: int | None = None
+    entry_offset: float = 0.0
 
     def build_strategy(self) -> Strategy:
         registration = STRATEGY_REGISTRY[self.strategy_key]
@@ -120,6 +123,7 @@ def parse_run_options(payload: Mapping[str, Any] | None) -> RunOptions:
     if not isinstance(payload, Mapping):
         raise TypeError("request body must be a JSON object")
 
+    entry_offset = validate_entry_offset(payload.get("entry_offset", 0.0))
     strategy_key, strategy_params = _parse_strategy_selection(payload)
     sizing = _parse_sizing_spec(payload.get("sizing_spec"))
     backtester_args = _parse_backtester_args(payload.get("backtester_args"))
@@ -145,6 +149,7 @@ def parse_run_options(payload: Mapping[str, Any] | None) -> RunOptions:
         market_type=market_type,
         backtest_interval=backtest_interval,
         exchange_req_max_retries=max_retries,
+        entry_offset=entry_offset,
     )
 
 

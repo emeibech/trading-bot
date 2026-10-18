@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+from typing import Any
 
 import numpy as np
 
 from ..config import AppConfig
 from ..exchange.base import ExchangeAdapter
+from ..execution.entry_policy import EntryPolicy
 from ..execution.paper_broker import PaperBroker
-from ..models import ActionKind, MarketType, PositionSide, SizingSpec
+from ..models import ActionKind, MarketType, Position, PositionSide, SizingSpec
 from ..storage.session_store import SessionStore
 from ..strategies.base import Strategy
 from ..utils import (
@@ -44,9 +46,12 @@ class Backtester:
         initial_balance: float | None = None,
         fee_bps: float | None = None,
         leverage: int = 1,
+        entry_offset: float = 0.0,
     ) -> dict:
+        entry_policy = EntryPolicy(entry_offset)
         interval = normalize_interval(interval)
         step_ms = interval_to_ms(interval)
+
         if step_ms <= 0:
             raise ValueError("interval must have a positive duration")
 
@@ -55,6 +60,7 @@ class Backtester:
 
         if self.market_type == MarketType.SPOT and leverage != 1:
             raise ValueError("leverage only applies to futures")
+
         if start_time is not None and end_time is not None and start_time > end_time:
             raise ValueError("start_date must be less than or equal to end_date")
 
@@ -89,8 +95,6 @@ class Backtester:
         )
 
         if not df.empty:
-            # Enforce the closed-candle boundary even if an adapter returns an
-            # unfinished candle or one extending past the requested end.
             df = df.loc[df["close_time"] <= fetch_end].reset_index(drop=True)
 
         if df.empty:
@@ -121,10 +125,43 @@ class Backtester:
         open_trade: dict | None = None
         equity_curve: list[dict] = []
 
+        def entry_trade(
+            position: Position,
+            fee: float,
+            metadata: dict[str, Any],
+        ) -> dict[str, Any]:
+            return {
+                "symbol": symbol,
+                "asset": symbol,
+                "market_type": self.market_type.value,
+                "side": position.side.value,
+                "entry_time": position.entry_time,
+                "entry_price": position.entry_price,
+                "entry_reason": metadata["reason"],
+                "qty": position.qty,
+                "leverage": leverage,
+                "entry_offset": entry_policy.offset,
+                "signal_time": metadata["timestamp"],
+                "reference_price": metadata["close_price"],
+                "momentum": metadata["momentum"],
+                "buy_level": metadata["buy_level"],
+                "sell_level": metadata["sell_level"],
+                "open_fee": fee,
+            }
+
         for idx in trading_indices:
             row = prepared.iloc[int(idx)]
             close_price = float(row["close"])
             timestamp = int(row["close_time"])
+
+            fill = broker.fill_pending_entry(row.to_dict())
+            if fill is not None:
+                assert broker.position is not None
+                open_trade = entry_trade(
+                    broker.position,
+                    fill["fee"],
+                    fill["order"]["metadata"],
+                )
 
             equity_curve.append(
                 {
@@ -145,7 +182,10 @@ class Backtester:
 
             for action in decision.actions:
                 if action.kind in (ActionKind.ENTER_LONG, ActionKind.ENTER_SHORT):
-                    # The broker/backtester currently support one open position.
+                    # A new entry intent supersedes the old pending entry even
+                    # when the replacement is subsequently rejected.
+                    broker.cancel_pending_entry()
+
                     if broker.position is not None:
                         continue
 
@@ -160,13 +200,24 @@ class Backtester:
                     ):
                         continue
 
+                    entry_price = (
+                        entry_policy.limit_price(
+                            action.close_price,
+                            side,
+                            rules.tick_size,
+                        )
+                        if entry_policy.offset
+                        else close_price
+                    )
+
                     qty = broker.size_qty(
-                        close_price,
+                        entry_price,
                         sizing,
                         rules,
                         leverage=leverage,
                     )
-                    notional = qty * close_price
+                    notional = qty * entry_price
+
                     if (
                         qty <= 0
                         or (rules.min_qty and qty < rules.min_qty)
@@ -174,28 +225,27 @@ class Backtester:
                     ):
                         continue
 
-                    _, fee = broker.open_position(
+                    metadata = action.to_dict()
+
+                    if entry_policy.offset:
+                        broker.submit_entry_limit(
+                            symbol=symbol,
+                            side=side,
+                            qty=qty,
+                            price=entry_price,
+                            submitted_at=timestamp,
+                            metadata=metadata,
+                        )
+                        continue
+
+                    position, fee = broker.open_position(
                         symbol,
                         side,
                         qty,
-                        close_price,
+                        entry_price,
                         timestamp,
                     )
-                    open_trade = {
-                        "symbol": symbol,
-                        "asset": symbol,
-                        "market_type": self.market_type.value,
-                        "side": side.value,
-                        "entry_time": timestamp,
-                        "entry_price": close_price,
-                        "entry_reason": action.reason,
-                        "qty": qty,
-                        "leverage": leverage,
-                        "momentum": decision.momentum,
-                        "buy_level": decision.buy_level,
-                        "sell_level": decision.sell_level,
-                        "open_fee": fee,
-                    }
+                    open_trade = entry_trade(position, fee, metadata)
 
                 elif action.kind in (ActionKind.EXIT_LONG, ActionKind.EXIT_SHORT):
                     if broker.position is None or open_trade is None:
@@ -236,6 +286,7 @@ class Backtester:
             "market_type": self.market_type.value,
             "interval": interval,
             "strategy": self.strategy.name,
+            "entry_offset": entry_policy.offset,
             "requested_start_date": start_date,
             "requested_end_date": end_date,
             "leverage": leverage,
@@ -245,6 +296,7 @@ class Backtester:
             "final_cash_balance": broker.cash_balance,
             "final_equity": broker.equity(final_mark),
             "open_position": broker.position.to_dict() if broker.position else None,
+            "pending_entry": broker.pending_entry,
             "num_closed_trades": len(trades),
             "win_rate": (
                 sum(1 for trade in trades if trade["realized_pnl"] > 0) / len(trades)
@@ -256,6 +308,13 @@ class Backtester:
         }
 
         if self.session:
+            self.session.update_state(
+                entry_offset=entry_policy.offset,
+                balance_quote=broker.equity(final_mark),
+                paper_cash_balance=broker.cash_balance,
+                position=broker.position.to_dict() if broker.position else None,
+                pending_entry=broker.pending_entry,
+            )
             self.session.append_event(
                 {
                     "ts": utc_now_iso(),

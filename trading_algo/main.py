@@ -207,6 +207,7 @@ def build_trade_orchestrator(
         sizing=options.sizing,
         adapter=adapter,
         leverage=options.leverage,
+        entry_offset=options.entry_offset,
     )
 
 
@@ -297,8 +298,6 @@ def _run_backtest_range(
     adapter: ExchangeAdapter,
     backtester_args: dict[str, Any],
 ) -> dict:
-    # Only the exchange adapter/cache is shared between slices.
-    # Strategy instances, broker state, and session files are independent.
     strategy = options.build_strategy()
     session = SessionStore(
         project_dir=config.project_dir,
@@ -325,11 +324,13 @@ def _run_backtest_range(
         initial_balance=backtester_args.get("initial_balance"),
         fee_bps=backtester_args.get("fee_bps"),
         leverage=options.leverage,
+        entry_offset=options.entry_offset,
     )
 
     return {
         "symbol": options.symbol,
         "leverage": options.leverage,
+        "entry_offset": options.entry_offset,
         "interval": options.interval,
         "market_type": options.market_type.value,
         "summary": {
