@@ -32,6 +32,7 @@ from ..strategies.base import Strategy
 from ..utils import interval_to_ms, normalize_interval, now_ms, utc_now_iso
 from .entry_policy import EntryPolicy
 from .paper_broker import PaperBroker
+from .position_risk import PositionRiskManager, TrailingStopLoss
 
 _EPSILON = 1e-12
 
@@ -60,6 +61,7 @@ class TradeOrchestrator:
         leverage: int = 1,
         session_store: SessionStore | None = None,
         entry_offset: float = 0.0,
+        trailing_stop_loss: TrailingStopLoss | None = None,
     ) -> None:
         self.entry_policy = EntryPolicy(entry_offset)
         self.config = config
@@ -76,6 +78,7 @@ class TradeOrchestrator:
         self._lock = threading.RLock()
         self._stop_requested = threading.Event()
         self._active_limit_order: dict[str, Any] | None = None
+        self.risk = PositionRiskManager(trailing_stop_loss, strategy)
 
         if self.market_type == MarketType.SPOT and self.leverage != 1:
             raise ValueError("leverage only applies to futures")
@@ -90,6 +93,8 @@ class TradeOrchestrator:
         )
 
         state = self.session.get_state()
+        self.risk.restore(state.get("position_risk"))
+
         self._trading_suspended = self.mode == Mode.LIVE and bool(
             state.get("trading_suspended", False)
         )
@@ -140,6 +145,9 @@ class TradeOrchestrator:
                 )
 
             self._sync_live_state_from_exchange(reason="session_start")
+
+        self.risk.sync_position(self.position)
+        self.session.update_state(position_risk=self.risk.to_dict())
 
     def _set_active_limit_order(
         self,
@@ -367,23 +375,33 @@ class TradeOrchestrator:
                     emit_event=False,
                 )
 
-            decision = self.strategy.decide(
+            self.risk.sync_position(self.position)
+
+            last_open_time = int(row["open_time"])
+            state = self.session.get_state()
+            last_processed = state.get("last_processed_open_time")
+            duplicate = (
+                last_processed is not None and int(last_processed) >= last_open_time
+            )
+
+            if duplicate and not self.risk.exit_pending:
+                self.session.update_state(position_risk=self.risk.to_dict())
+                return self._tick_result(
+                    status="no_new_candle",
+                    row=row,
+                    decision=None,
+                    balance=self._current_balance(float(row["close"])),
+                )
+
+            decision = self.risk.decide(
                 prepared,
                 idx,
                 self.position,
             )
 
-            last_open_time = int(row["open_time"])
-            state = self.session.get_state()
-            last_processed = state.get("last_processed_open_time")
-
-            if last_processed is not None and int(last_processed) >= last_open_time:
-                return self._tick_result(
-                    status="no_new_candle",
-                    row=row,
-                    decision=decision,
-                    balance=self._current_balance(float(row["close"])),
-                )
+            # A recoverable execution failure must not discard activation,
+            # the tightened stop, or a pending protective exit.
+            self.session.update_state(position_risk=self.risk.to_dict())
 
             for action in decision.actions:
                 self._execute_action(action, row)
@@ -400,6 +418,7 @@ class TradeOrchestrator:
                 last_processed_open_time=last_open_time,
                 balance_quote=balance,
                 position=self.position.to_dict() if self.position else None,
+                position_risk=self.risk.to_dict(),
                 candle_history={
                     "file": str(history.path),
                     "last_ingested_open_time": int(candles.iloc[-1]["open_time"]),
@@ -427,6 +446,7 @@ class TradeOrchestrator:
                     "sell_level": decision.sell_level,
                     "signal": decision.signal.value,
                     "position": self.position.to_dict() if self.position else None,
+                    "position_risk": self.risk.to_dict(),
                     "balance_quote": balance,
                 }
             )
@@ -438,7 +458,27 @@ class TradeOrchestrator:
                 balance=balance,
             )
 
+    def _execute_action(
+        self,
+        action: StrategyAction,
+        row: pd.Series,
+    ) -> None:
+        try:
+            self._execute_action_without_risk(action, row)
+        finally:
+            # Observe every exit and entry separately so same-side re-entry
+            # cannot inherit the previous position's trailing state.
+            self.risk.sync_position(self.position)
+            self.session.update_state(position_risk=self.risk.to_dict())
+
     def cancel_active_trades(self, reason: str) -> dict[str, Any]:
+        try:
+            return self._cancel_active_trades_without_risk(reason)
+        finally:
+            self.risk.sync_position(self.position)
+            self.session.update_state(position_risk=self.risk.to_dict())
+
+    def _cancel_active_trades_without_risk(self, reason: str) -> dict[str, Any]:
         self._stop_requested.set()
 
         with self._lock:
@@ -736,7 +776,7 @@ class TradeOrchestrator:
 
         return qty
 
-    def _execute_action(
+    def _execute_action_without_risk(
         self,
         action: StrategyAction,
         row: pd.Series,
@@ -1027,7 +1067,11 @@ class TradeOrchestrator:
                 fallback_price=price,
                 reduce_only=self.market_type != MarketType.SPOT,
                 expires_at_ms=expires_at_ms,
-                force_market=action.reason == "stop_loss",
+                force_market=action.reason
+                in {
+                    "stop_loss",
+                    "trailing_stop_loss",
+                },
             )
             executed_qty = execution["executed_qty"]
 

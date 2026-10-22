@@ -8,6 +8,7 @@ from typing import Any
 
 from .backtesting.date_range import BacktestDateRange, BacktestInterval
 from .execution.entry_policy import validate_entry_offset
+from .execution.position_risk import TrailingStopLoss
 from .models import MarketType, SizeMode, SizingSpec
 from .strategies.base import Strategy
 from .strategies.bollinger_rsi import BollingerRsiStrategy
@@ -45,6 +46,7 @@ _RESERVED_TOP_LEVEL_KEYS = {
     "market_type",
     "exchange_req_max_retries",
     "entry_offset",
+    "trailing_stop_loss",
 }
 
 
@@ -100,6 +102,7 @@ class RunOptions:
     backtest_interval: BacktestInterval | None = None
     exchange_req_max_retries: int | None = None
     entry_offset: float = 0.0
+    trailing_stop_loss: TrailingStopLoss | None = None
 
     def build_strategy(self) -> Strategy:
         registration = STRATEGY_REGISTRY[self.strategy_key]
@@ -124,11 +127,22 @@ def parse_run_options(payload: Mapping[str, Any] | None) -> RunOptions:
         raise TypeError("request body must be a JSON object")
 
     entry_offset = validate_entry_offset(payload.get("entry_offset", 0.0))
+    trailing_stop_loss = TrailingStopLoss.from_request(
+        payload.get("trailing_stop_loss")
+    )
     strategy_key, strategy_params = _parse_strategy_selection(payload)
     sizing = _parse_sizing_spec(payload.get("sizing_spec"))
     backtester_args = _parse_backtester_args(payload.get("backtester_args"))
     symbol, leverage, interval, market_type = _parse_market_options(payload)
     backtest_interval = _parse_backtest_interval(payload.get("backtest_interval"))
+
+    if (
+        trailing_stop_loss is not None
+        and not STRATEGY_REGISTRY[strategy_key].strategy_cls.supports_stop_loss_override
+    ):
+        raise ValueError(
+            f"strategy {strategy_key} does not support external stop-loss overrides"
+        )
 
     max_retries = payload.get("exchange_req_max_retries")
     if max_retries is not None and (
@@ -150,6 +164,7 @@ def parse_run_options(payload: Mapping[str, Any] | None) -> RunOptions:
         backtest_interval=backtest_interval,
         exchange_req_max_retries=max_retries,
         entry_offset=entry_offset,
+        trailing_stop_loss=trailing_stop_loss,
     )
 
 

@@ -9,6 +9,7 @@ from ..config import AppConfig
 from ..exchange.base import ExchangeAdapter
 from ..execution.entry_policy import EntryPolicy
 from ..execution.paper_broker import PaperBroker
+from ..execution.position_risk import PositionRiskManager, TrailingStopLoss
 from ..models import ActionKind, MarketType, Position, PositionSide, SizingSpec
 from ..storage.session_store import SessionStore
 from ..strategies.base import Strategy
@@ -47,8 +48,10 @@ class Backtester:
         fee_bps: float | None = None,
         leverage: int = 1,
         entry_offset: float = 0.0,
+        trailing_stop_loss: TrailingStopLoss | None = None,
     ) -> dict:
         entry_policy = EntryPolicy(entry_offset)
+        risk = PositionRiskManager(trailing_stop_loss, self.strategy)
         interval = normalize_interval(interval)
         step_ms = interval_to_ms(interval)
 
@@ -162,6 +165,7 @@ class Backtester:
                     fill["fee"],
                     fill["order"]["metadata"],
                 )
+                risk.sync_position(broker.position)
 
             equity_curve.append(
                 {
@@ -174,7 +178,7 @@ class Backtester:
             if idx < self.strategy.warmup_bars():
                 continue
 
-            decision = self.strategy.decide(
+            decision = risk.decide(
                 prepared,
                 int(idx),
                 broker.position,
@@ -182,8 +186,6 @@ class Backtester:
 
             for action in decision.actions:
                 if action.kind in (ActionKind.ENTER_LONG, ActionKind.ENTER_SHORT):
-                    # A new entry intent supersedes the old pending entry even
-                    # when the replacement is subsequently rejected.
                     broker.cancel_pending_entry()
 
                     if broker.position is not None:
@@ -246,6 +248,7 @@ class Backtester:
                         timestamp,
                     )
                     open_trade = entry_trade(position, fee, metadata)
+                    risk.sync_position(broker.position)
 
                 elif action.kind in (ActionKind.EXIT_LONG, ActionKind.EXIT_SHORT):
                     if broker.position is None or open_trade is None:
@@ -259,6 +262,7 @@ class Backtester:
                     if broker.position.side != expected_side:
                         continue
 
+                    exit_risk = risk.to_dict()
                     realized_pnl, close_fee = broker.close_position(
                         close_price,
                         timestamp,
@@ -271,10 +275,12 @@ class Backtester:
                             "close_fee": close_fee,
                             "realized_pnl": realized_pnl,
                             "exit_reason": action.reason,
+                            "position_risk_at_exit": exit_risk,
                             "balance_after_trade": broker.cash_balance,
                         }
                     )
                     open_trade = None
+                    risk.sync_position(None)
 
         first_row = prepared.iloc[int(trading_indices[0])]
         last_row = prepared.iloc[int(trading_indices[-1])]
@@ -287,6 +293,10 @@ class Backtester:
             "interval": interval,
             "strategy": self.strategy.name,
             "entry_offset": entry_policy.offset,
+            "trailing_stop_loss": (
+                trailing_stop_loss.to_dict() if trailing_stop_loss else None
+            ),
+            "position_risk": risk.to_dict(),
             "requested_start_date": start_date,
             "requested_end_date": end_date,
             "leverage": leverage,
@@ -314,6 +324,7 @@ class Backtester:
                 paper_cash_balance=broker.cash_balance,
                 position=broker.position.to_dict() if broker.position else None,
                 pending_entry=broker.pending_entry,
+                position_risk=risk.to_dict(),
             )
             self.session.append_event(
                 {

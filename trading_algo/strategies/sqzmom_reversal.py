@@ -55,6 +55,7 @@ class SqzMomReversalStrategy(Strategy):
     volume_mode: str = "reverse"
     volume_window_days: int = 30
     volume_multiplier: float = 0.45
+    supports_stop_loss_override = True
 
     def __post_init__(self) -> None:
         if not isinstance(self.volume_mode, str):
@@ -295,6 +296,21 @@ class SqzMomReversalStrategy(Strategy):
         idx: int,
         position: Position | None,
     ) -> StrategyDecision:
+        return self.decide_with_stop_loss(
+            prepared,
+            idx,
+            position,
+            stop_loss_enabled=True,
+        )
+
+    def decide_with_stop_loss(
+        self,
+        prepared: pd.DataFrame,
+        idx: int,
+        position: Position | None,
+        *,
+        stop_loss_enabled: bool,
+    ) -> StrategyDecision:
         row = prepared.iloc[idx]
         momentum = safe_float(row["momentum"])
         buy_level = safe_float(row["buy_level"])
@@ -310,7 +326,6 @@ class SqzMomReversalStrategy(Strategy):
             sell_level=sell_level,
         )
 
-        # Retain the original behavior when momentum is unavailable.
         if momentum is None:
             return decision
 
@@ -333,7 +348,7 @@ class SqzMomReversalStrategy(Strategy):
             stop_price = (
                 position.entry_price
                 * (1.0 - self.stop_loss_pct if is_long else 1.0 + self.stop_loss_pct)
-                if self.stop_loss_pct > 0
+                if stop_loss_enabled and self.stop_loss_pct > 0
                 else None
             )
             take_price = (

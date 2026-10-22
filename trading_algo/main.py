@@ -208,6 +208,7 @@ def build_trade_orchestrator(
         adapter=adapter,
         leverage=options.leverage,
         entry_offset=options.entry_offset,
+        trailing_stop_loss=options.trailing_stop_loss,
     )
 
 
@@ -325,12 +326,16 @@ def _run_backtest_range(
         fee_bps=backtester_args.get("fee_bps"),
         leverage=options.leverage,
         entry_offset=options.entry_offset,
+        trailing_stop_loss=options.trailing_stop_loss,
     )
 
     return {
         "symbol": options.symbol,
         "leverage": options.leverage,
         "entry_offset": options.entry_offset,
+        "trailing_stop_loss": (
+            options.trailing_stop_loss.to_dict() if options.trailing_stop_loss else None
+        ),
         "interval": options.interval,
         "market_type": options.market_type.value,
         "summary": {
