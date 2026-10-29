@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from math import isfinite
 from typing import Any
@@ -47,6 +47,7 @@ _RESERVED_TOP_LEVEL_KEYS = {
     "exchange_req_max_retries",
     "entry_offset",
     "trailing_stop_loss",
+    "binance_credentials",
 }
 
 
@@ -90,6 +91,38 @@ STRATEGY_REGISTRY: dict[str, StrategyRegistration] = {
 
 
 @dataclass(frozen=True)
+class BinanceCredentials:
+    api_key: str = field(repr=False)
+    api_secret: str = field(repr=False)
+
+    def __post_init__(self) -> None:
+        for name in ("api_key", "api_secret"):
+            value = getattr(self, name)
+
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(
+                    f"binance_credentials.{name} must be a non-empty string"
+                )
+
+            object.__setattr__(self, name, value.strip())
+
+    @classmethod
+    def from_request(cls, raw: Any) -> BinanceCredentials:
+        if not isinstance(raw, Mapping):
+            raise TypeError("binance_credentials must be a JSON object")
+
+        if set(raw) != {"api_key", "api_secret"}:
+            raise ValueError(
+                "binance_credentials must contain exactly api_key and api_secret"
+            )
+
+        return cls(
+            api_key=raw["api_key"],
+            api_secret=raw["api_secret"],
+        )
+
+
+@dataclass(frozen=True)
 class RunOptions:
     strategy_key: str
     strategy_params: dict[str, Any]
@@ -103,6 +136,10 @@ class RunOptions:
     exchange_req_max_retries: int | None = None
     entry_offset: float = 0.0
     trailing_stop_loss: TrailingStopLoss | None = None
+    binance_credentials: BinanceCredentials | None = field(
+        default=None,
+        repr=False,
+    )
 
     def build_strategy(self) -> Strategy:
         registration = STRATEGY_REGISTRY[self.strategy_key]
@@ -125,6 +162,12 @@ def parse_run_options(payload: Mapping[str, Any] | None) -> RunOptions:
 
     if not isinstance(payload, Mapping):
         raise TypeError("request body must be a JSON object")
+
+    credentials = (
+        BinanceCredentials.from_request(payload["binance_credentials"])
+        if "binance_credentials" in payload
+        else None
+    )
 
     entry_offset = validate_entry_offset(payload.get("entry_offset", 0.0))
     trailing_stop_loss = TrailingStopLoss.from_request(
@@ -165,6 +208,7 @@ def parse_run_options(payload: Mapping[str, Any] | None) -> RunOptions:
         exchange_req_max_retries=max_retries,
         entry_offset=entry_offset,
         trailing_stop_loss=trailing_stop_loss,
+        binance_credentials=credentials,
     )
 
 

@@ -2,15 +2,15 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
 @dataclass
 class AppConfig:
     project_dir: Path
-    binance_api_key: str = ""
-    binance_api_secret: str = ""
+    binance_api_key: str = field(default="", repr=False)
+    binance_api_secret: str = field(default="", repr=False)
     mock_initial_balance: float = 100.0
     fee_bps: float = 2.0
     request_timeout_seconds: int = 30

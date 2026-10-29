@@ -117,6 +117,9 @@ async def _dispatch(
     mode: str,
     options: RunOptions,
 ) -> tuple[int, dict]:
+    if options.binance_credentials is not None and mode != "live":
+        raise ValueError("binance_credentials is only supported in live mode")
+
     if options.exchange_req_max_retries is not None:
         config = replace(
             config,
@@ -194,6 +197,31 @@ def build_trade_orchestrator(
     mode: Mode,
     options: RunOptions,
 ) -> TradeOrchestrator:
+    credentials = options.binance_credentials
+
+    if credentials is not None:
+        if mode != Mode.LIVE:
+            raise ValueError("binance_credentials is only supported in live mode")
+
+        # Never mutate the application configuration or combine credentials
+        # from different sources.
+        config = replace(
+            config,
+            binance_api_key=credentials.api_key,
+            binance_api_secret=credentials.api_secret,
+        )
+
+    if mode == Mode.LIVE and (
+        not isinstance(config.binance_api_key, str)
+        or not config.binance_api_key.strip()
+        or not isinstance(config.binance_api_secret, str)
+        or not config.binance_api_secret.strip()
+    ):
+        raise ValueError(
+            "live trading requires a Binance API key and secret; "
+            "provide binance_credentials or configure both environment variables"
+        )
+
     strategy = options.build_strategy()
     adapter = build_binance_adapter(options.market_type, config)
 
