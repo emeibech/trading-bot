@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from ..utils import seconds_until_next_interval_boundary
+from ..utils import SESSION_TICK_GRACE_SECONDS, interval_to_ms, now_ms
 
 
 @dataclass(frozen=True)
@@ -13,6 +13,9 @@ class DashboardRow:
     label: str
     value: str
     style: str = ""
+    age_seconds: int | None = None
+    poll_seconds: int | None = None
+    interval_seconds: int | None = None
 
 
 @dataclass(frozen=True)
@@ -188,11 +191,26 @@ def build_dashboard_view(
         ]
     )
 
+    state = session.get("state", {})
     balance = tick.get("balance_quote")
     if balance is None:
-        balance = session.get("state", {}).get("balance_quote")
+        balance = state.get("balance_quote")
 
-    balance_label = "Available quote balance" if mode == "live" else "Paper equity"
+    balance_label = "Paper equity"
+    if mode == "live" and session.get("market_type") == "spot":
+        balance_label = "Portfolio equity"
+        if position is not None:
+            mark = position.get("mark_price") or candle.get("close_price")
+            balance = (
+                balance + position["qty"] * mark
+                if balance is not None and mark is not None
+                else None
+            )
+    elif mode == "live":
+        balance_label = "Margin balance"
+        balance = state.get("margin_balance_quote")
+
+    age = _snapshot_age(tick.get("observed_at"))
     health_rows = [
         DashboardRow(balance_label, f"{_number(balance, 4)} {quote_asset}"),
         DashboardRow("Last tick", str(tick.get("status", "waiting"))),
@@ -200,7 +218,9 @@ def build_dashboard_view(
             "Snapshot observed",
             str(tick.get("observed_at") or session.get("started_at", "—")),
         ),
-        DashboardRow("Snapshot age", _snapshot_age(tick.get("observed_at"))),
+        DashboardRow(
+            "Snapshot age", _duration(age) if age is not None else "—", age_seconds=age
+        ),
         DashboardRow(
             "Candle closed (UTC)",
             _timestamp(candle.get("close_time")),
@@ -225,11 +245,16 @@ def build_dashboard_view(
     ]
 
     if status == "running":
-        wait_seconds = seconds_until_next_interval_boundary(session["interval"]) + 2
+        interval = interval_to_ms(session["interval"]) // 1000
+        elapsed = (now_ms() // 1000 - SESSION_TICK_GRACE_SECONDS) % interval
+        wait_seconds = interval - elapsed
         health_rows.append(
             DashboardRow(
                 "Next scheduled candle poll",
-                f"~{int(wait_seconds)} seconds",
+                _duration(wait_seconds),
+                "cyan",
+                poll_seconds=wait_seconds,
+                interval_seconds=interval,
             )
         )
 
@@ -339,17 +364,20 @@ def _timestamp(timestamp_ms: int | None) -> str:
     ).strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
-def _snapshot_age(observed_at: str | None) -> str:
+def _snapshot_age(observed_at: str | None) -> int | None:
     if not observed_at:
-        return "—"
+        return None
 
     timestamp = datetime.fromisoformat(observed_at)
     if timestamp.tzinfo is None:
         timestamp = timestamp.replace(tzinfo=UTC)
 
-    age_seconds = max(
+    return max(
         int((datetime.now(UTC) - timestamp).total_seconds()),
         0,
     )
-    minutes, seconds = divmod(age_seconds, 60)
-    return f"{minutes}m {seconds}s"
+
+
+def _duration(total_seconds: int) -> str:
+    minutes, seconds = divmod(total_seconds, 60)
+    return f"{minutes}m {seconds:02d}s"

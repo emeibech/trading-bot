@@ -18,6 +18,7 @@ from .backtesting.date_range import BacktestDateRange
 from .config import AppConfig
 from .exchange.base import ExchangeAdapter
 from .exchange.binance import build_binance_adapter
+from .execution.html_dashboard import DASHBOARD_SCRIPT_HASH
 from .execution.orchestrator import TradeOrchestrator
 from .execution.session_manager import ActiveTradingSessionManager
 from .models import Mode
@@ -98,6 +99,7 @@ async def session_dashboard(
             "Cache-Control": "no-store",
             "Content-Security-Policy": (
                 "default-src 'none'; style-src 'unsafe-inline'; "
+                f"script-src 'sha256-{DASHBOARD_SCRIPT_HASH}'; "
                 "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
             ),
             "X-Content-Type-Options": "nosniff",

@@ -9,13 +9,16 @@ from typing import Any
 
 from ..exchange.errors import OrderSubmissionUncertain, RecoverableExchangeError
 from ..models import Mode
-from ..utils import seconds_until_next_interval_boundary, utc_now_iso
+from ..utils import (
+    SESSION_TICK_GRACE_SECONDS,
+    seconds_until_next_interval_boundary,
+    utc_now_iso,
+)
 from .html_dashboard import TradingDashboard
 from .orchestrator import TradeOrchestrator
 
 logger = logging.getLogger(__name__)
 
-_SESSION_TICK_GRACE_SECONDS = 2.0
 _THREAD_JOIN_TIMEOUT_SECONDS = 20.0
 _RECOVERY_POLL_SECONDS = 5.0
 
@@ -315,7 +318,7 @@ class ActiveTradingSessionManager:
             while not handle.stop_event.is_set():
                 next_tick_at = time.monotonic() + (
                     seconds_until_next_interval_boundary(handle.orchestrator.interval)
-                    + _SESSION_TICK_GRACE_SECONDS
+                    + SESSION_TICK_GRACE_SECONDS
                 )
 
                 self._poll_once(handle)

@@ -13,7 +13,7 @@ import requests
 
 from ..config import AppConfig
 from ..models import MarketType, Position, PositionSide, SymbolRules
-from ..utils import interval_to_ms, normalize_interval, now_ms
+from ..utils import interval_to_ms, normalize_interval, now_ms, safe_float
 from .base import ExchangeAdapter
 from .errors import (
     BinanceAPIError,
@@ -769,6 +769,14 @@ class BinanceUsdmFuturesAdapter(BinanceRestAdapter):
             if row["asset"] == quote_asset:
                 return float(row["availableBalance"])
         return 0.0
+
+    def get_quote_balances(self, quote_asset: str) -> tuple[float, float | None]:
+        account = self._request("GET", "/fapi/v3/account", signed=True)
+        for asset in account["assets"]:
+            if asset["asset"] == quote_asset:
+                available = float(asset["availableBalance"])
+                return available, safe_float(asset.get("marginBalance"))
+        return 0.0, None
 
     def get_position(self, symbol: str) -> Position | None:
         payload = self._request(

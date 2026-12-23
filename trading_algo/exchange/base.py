@@ -33,6 +33,10 @@ class ExchangeAdapter(ABC):
     def get_quote_balance(self, quote_asset: str) -> float:
         raise NotImplementedError
 
+    def get_quote_balances(self, quote_asset: str) -> tuple[float, float | None]:
+        """Return available funds and, for margin accounts, marked equity."""
+        return self.get_quote_balance(quote_asset), None
+
     @abstractmethod
     def get_position(self, symbol: str) -> Position | None:
         raise NotImplementedError

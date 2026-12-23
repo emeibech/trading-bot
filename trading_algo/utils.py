@@ -9,6 +9,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+SESSION_TICK_GRACE_SECONDS = 2
+
 
 def now_ms() -> int:
     return int(time.time() * 1000)

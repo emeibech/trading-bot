@@ -575,7 +575,7 @@ class TradeOrchestrator:
         if self.mode != Mode.LIVE:
             return
 
-        balance = self.adapter.get_quote_balance(self.rules.quote_asset)
+        balance, margin_balance = self.adapter.get_quote_balances(self.rules.quote_asset)
         previous_position = self.position.to_dict() if self.position else None
 
         # Spot has balances rather than a position endpoint. Session-owned
@@ -585,6 +585,7 @@ class TradeOrchestrator:
 
         self.session.update_state(
             balance_quote=balance,
+            margin_balance_quote=margin_balance,
             position=self.position.to_dict() if self.position else None,
         )
 

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import hashlib
 import logging
 import threading
 from collections import deque
@@ -10,12 +12,42 @@ from html import escape
 from typing import Any
 
 from .dashboard_view import (
+    DashboardRow,
     DashboardSection,
     DashboardView,
     build_dashboard_view,
 )
 
 _REFRESH_SECONDS = 900
+
+_TIMER_SCRIPT = """
+(() => {
+    const timers = document.querySelectorAll('[data-timer]');
+    const started = Date.now();
+
+    function update() {
+        const elapsed = Math.max(0, Math.floor((Date.now() - started) / 1000));
+        for (const timer of timers) {
+            const {timer: kind, seconds, interval} = timer.dataset;
+            let total = Number(seconds) + (kind === 'age' ? elapsed : -elapsed);
+            if (kind === 'poll' && total < 0) {
+                total = (total % Number(interval) + Number(interval)) % Number(interval);
+            }
+            total = Math.max(0, total);
+            const minutes = Math.floor(total / 60);
+            const remainder = String(total % 60).padStart(2, '0');
+            timer.textContent = `${minutes}m ${remainder}s`;
+        }
+    }
+
+    update();
+    setInterval(update, 1000);
+    document.addEventListener('visibilitychange', update);
+})();
+"""
+DASHBOARD_SCRIPT_HASH = base64.b64encode(
+    hashlib.sha256(_TIMER_SCRIPT.encode()).digest()
+).decode("ascii")
 
 _LIGHT_VARIABLES = """
     color-scheme: light;
@@ -292,6 +324,7 @@ dd {
 }
 
 .page-footer {
+    font-variant-numeric: tabular-nums;
     margin-top: 0.75rem;
     color: var(--muted);
     font-size: 0.625rem;
@@ -496,7 +529,7 @@ def render_dashboard_page(
     *,
     bg: str | None = None,
 ) -> str:
-    """Render ordered sessions in one responsive, script-free page."""
+    """Render session snapshots with optional client-side timers."""
     page_class = {
         "dark": "bg-dark",
         "light": "bg-light",
@@ -549,9 +582,10 @@ def render_dashboard_page(
     <main>
         {content}
         <footer class="page-footer">
-            Automatically refreshes every {_REFRESH_SECONDS} seconds
+            Next refresh in <span data-timer="refresh" data-seconds="{_REFRESH_SECONDS}">{_REFRESH_SECONDS} seconds</span>
         </footer>
     </main>
+    <script>{_TIMER_SCRIPT}</script>
 </body>
 </html>
 """
@@ -604,11 +638,23 @@ def _render_session(
     )
 
 
+def _timer_attributes(row: DashboardRow) -> str:
+    if row.age_seconds is not None:
+        return f' data-timer="age" data-seconds="{row.age_seconds:d}"'
+    if row.poll_seconds is not None and row.interval_seconds is not None:
+        return (
+            f' data-timer="poll" data-seconds="{row.poll_seconds:d}"'
+            f' data-interval="{row.interval_seconds:d}"'
+        )
+    return ""
+
+
 def _render_section(section: DashboardSection) -> str:
     rows = "".join(
         '<div class="metric">'
         f"<dt>{escape(row.label)}</dt>"
-        f'<dd class="{_tone_class(row.style)}">{escape(row.value)}</dd>'
+        f'<dd class="{_tone_class(row.style)}"{_timer_attributes(row)}>'
+        f"{escape(row.value)}</dd>"
         "</div>"
         for row in section.rows
     )
