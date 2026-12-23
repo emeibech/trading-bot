@@ -22,25 +22,110 @@ _REFRESH_SECONDS = 900
 
 _TIMER_SCRIPT = """
 (() => {
-    const timers = document.querySelectorAll('[data-timer]');
+    const panels = [...document.querySelectorAll('.session-block')];
+    const tabs = [...document.querySelectorAll('[role="tab"]')];
+    const footer = document.querySelector('.page-footer');
     const started = Date.now();
+    let active;
+    let request;
+    let refreshing = false;
 
-    function update() {
-        const elapsed = Math.max(0, Math.floor((Date.now() - started) / 1000));
-        for (const timer of timers) {
-            const {timer: kind, seconds, interval} = timer.dataset;
-            let total = Number(seconds) + (kind === 'age' ? elapsed : -elapsed);
-            if (kind === 'poll' && total < 0) {
-                total = (total % Number(interval) + Number(interval)) % Number(interval);
+    function duration(seconds) {
+        return `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, '0')}s`;
+    }
+
+    async function checkSnapshot(panel) {
+        const controller = new AbortController();
+        request = controller;
+        try {
+            const response = await fetch(location.href, {
+                cache: 'no-store', signal: controller.signal
+            });
+            if (!response.ok) throw new Error(`Dashboard HTTP ${response.status}`);
+            const page = new DOMParser().parseFromString(await response.text(), 'text/html');
+            if (controller.signal.aborted) return;
+            const current = [...page.querySelectorAll('.session-block')].find(
+                item => item.dataset.symbol === panel.dataset.symbol
+            );
+            if (!current || current.dataset.observed !== panel.dataset.observed ||
+                current.dataset.status !== panel.dataset.status) {
+                refreshing = true;
+                location.reload();
             }
-            total = Math.max(0, total);
-            const minutes = Math.floor(total / 60);
-            const remainder = String(total % 60).padStart(2, '0');
-            timer.textContent = `${minutes}m ${remainder}s`;
+        } catch (error) {
+            if (!controller.signal.aborted) footer.textContent = 'Snapshot unavailable · retrying…';
+        } finally {
+            if (request === controller) request = null;
         }
     }
 
-    update();
+    function update() {
+        if (refreshing) return;
+        const elapsed = Math.max(0, Math.floor((Date.now() - started) / 1000));
+        const age = active?.querySelector('[data-timer="age"]');
+        if (age) age.textContent = duration(Number(age.dataset.seconds) + elapsed);
+
+        const poll = active?.querySelector('[data-timer="poll"]');
+        const fallback = active ? 30 : Number(footer.dataset.seconds);
+        const remaining = (poll ? Number(poll.dataset.seconds) : fallback) - elapsed;
+        if (poll) poll.textContent = duration(Math.max(0, remaining));
+        if (remaining > 0) {
+            footer.textContent = `Next refresh in ${duration(remaining)}`;
+        } else if (!poll || remaining <= -10) {
+            refreshing = true;
+            request?.abort();
+            location.reload();
+        } else if (!request) {
+            footer.textContent = 'Updating snapshot…';
+            checkSnapshot(active);
+        }
+    }
+
+    function select(index) {
+        request?.abort();
+        request = null;
+        active = panels[index];
+        tabs.forEach((tab, i) => {
+            const selected = i === index;
+            tab.setAttribute('aria-selected', String(selected));
+            tab.tabIndex = selected ? 0 : -1;
+            panels[i].hidden = !selected;
+        });
+        if (active && (tabs.length || location.hash)) {
+            history.replaceState(null, '', '#' + encodeURIComponent(active.dataset.symbol));
+        }
+        update();
+    }
+
+    function selectFromHash() {
+        const index = panels.findIndex(panel =>
+            encodeURIComponent(panel.dataset.symbol) === location.hash.slice(1)
+        );
+        select(Math.max(0, index));
+    }
+
+    tabs.forEach((tab, i) => {
+        panels[i].setAttribute('role', 'tabpanel');
+        panels[i].setAttribute('aria-labelledby', tab.id);
+        panels[i].tabIndex = 0;
+        tab.addEventListener('click', () => select(i));
+        tab.addEventListener('keydown', event => {
+            let next;
+            switch (event.key) {
+                case 'ArrowLeft': next = (i + tabs.length - 1) % tabs.length; break;
+                case 'ArrowRight': next = (i + 1) % tabs.length; break;
+                case 'Home': next = 0; break;
+                case 'End': next = tabs.length - 1; break;
+                default: return;
+            }
+            event.preventDefault();
+            tabs[next].focus();
+            select(next);
+        });
+    });
+    if (tabs.length) tabs[0].parentElement.hidden = false;
+    selectFromHash();
+    window.addEventListener('hashchange', selectFromHash);
     setInterval(update, 1000);
     document.addEventListener('visibilitychange', update);
 })();
@@ -515,6 +600,8 @@ class TradingDashboard:
                     subtitle="Session details are temporarily unavailable.",
                     status="UNAVAILABLE",
                     status_style="yellow",
+                    symbol=str(session.get("symbol", "—")),
+                    interval=str(session.get("interval", "—")),
                     sections=(),
                     activity=(),
                 )
@@ -548,16 +635,48 @@ def render_dashboard_page(
             "</section>"
         )
     else:
-        content = "".join(
+        content = _render_tabs(views) + "".join(
             _render_session(session_id, view, index)
             for index, (session_id, view) in enumerate(views, start=1)
         )
 
     session_css = """
-.session-block + .session-block {
+.session-block:not([hidden]) ~ .session-block:not([hidden]) {
     margin-top: 2.5rem;
     padding-top: 2rem;
     border-top: 3px solid var(--accent);
+}
+
+.session-tabs:not([hidden]) {
+    display: flex;
+    gap: 0.35rem;
+    overflow-x: auto;
+    margin-bottom: 1.25rem;
+    border-bottom: 1px solid var(--separator);
+}
+
+.session-tabs button {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.75rem 1rem;
+    background: transparent;
+    border: 0;
+    border-bottom: 2px solid transparent;
+    border-radius: 0.5rem 0.5rem 0 0;
+    color: var(--muted);
+    font: inherit;
+    font-weight: 650;
+    cursor: pointer;
+}
+
+.session-tabs button:hover { background: var(--surface-subtle); }
+.session-tabs button:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
+.session-tabs button[aria-selected="true"] {
+    border-color: var(--accent);
+    color: var(--accent);
+    background: var(--glow);
 }
 
 .session-id {
@@ -574,21 +693,38 @@ def render_dashboard_page(
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="robots" content="noindex, nofollow">
-    <meta http-equiv="refresh" content="{_REFRESH_SECONDS}">
+    <noscript><meta http-equiv="refresh" content="{_REFRESH_SECONDS}"></noscript>
     <title>Trading sessions</title>
     <style>{_CSS}{session_css}</style>
 </head>
 <body>
     <main>
         {content}
-        <footer class="page-footer">
-            Next refresh in <span data-timer="refresh" data-seconds="{_REFRESH_SECONDS}">{_REFRESH_SECONDS} seconds</span>
+        <footer class="page-footer" data-seconds="{_REFRESH_SECONDS}">
+            Automatically refreshes every {_REFRESH_SECONDS} seconds
         </footer>
     </main>
     <script>{_TIMER_SCRIPT}</script>
 </body>
 </html>
 """
+
+
+def _render_tabs(views: Sequence[tuple[str, DashboardView]]) -> str:
+    if len(views) < 2:
+        return ""
+    buttons = "".join(
+        f'<button type="button" role="tab" id="tab-{index}" '
+        f'aria-controls="panel-{index}" aria-label="{escape(view.symbol)} · '
+        f'{escape(view.interval)} · {escape(view.status)}">'
+        f'<span class="status {_tone_class(view.status_style)}" aria-hidden="true"></span>'
+        f'{escape(view.symbol)} · {escape(view.interval)}</button>'
+        for index, (_, view) in enumerate(views, start=1)
+    )
+    return (
+        '<div class="session-tabs" role="tablist" aria-label="Trading sessions" hidden>'
+        f"{buttons}</div>"
+    )
 
 
 def _render_session(
@@ -620,7 +756,9 @@ def _render_session(
     )
 
     return (
-        f'<article class="session-block" aria-labelledby="{heading_id}">'
+        f'<article class="session-block" id="panel-{index}" aria-labelledby="{heading_id}" '
+        f'data-symbol="{escape(view.symbol)}" data-observed="{escape(view.observed_at)}" '
+        f'data-status="{escape(view.status)}">'
         "<header>"
         '<div class="heading">'
         f'<p class="eyebrow">Trading session {index}</p>'
@@ -641,11 +779,8 @@ def _render_session(
 def _timer_attributes(row: DashboardRow) -> str:
     if row.age_seconds is not None:
         return f' data-timer="age" data-seconds="{row.age_seconds:d}"'
-    if row.poll_seconds is not None and row.interval_seconds is not None:
-        return (
-            f' data-timer="poll" data-seconds="{row.poll_seconds:d}"'
-            f' data-interval="{row.interval_seconds:d}"'
-        )
+    if row.poll_seconds is not None:
+        return f' data-timer="poll" data-seconds="{row.poll_seconds:d}"'
     return ""
 
 

@@ -98,7 +98,7 @@ async def session_dashboard(
         headers={
             "Cache-Control": "no-store",
             "Content-Security-Policy": (
-                "default-src 'none'; style-src 'unsafe-inline'; "
+                "default-src 'none'; style-src 'unsafe-inline'; connect-src 'self'; "
                 f"script-src 'sha256-{DASHBOARD_SCRIPT_HASH}'; "
                 "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
             ),

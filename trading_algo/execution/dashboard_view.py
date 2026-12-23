@@ -15,7 +15,6 @@ class DashboardRow:
     style: str = ""
     age_seconds: int | None = None
     poll_seconds: int | None = None
-    interval_seconds: int | None = None
 
 
 @dataclass(frozen=True)
@@ -33,6 +32,9 @@ class DashboardView:
     status_style: str
     sections: tuple[DashboardSection, ...]
     activity: tuple[tuple[str, str, str], ...]
+    symbol: str = "—"
+    interval: str = "—"
+    observed_at: str = ""
 
 
 def build_dashboard_view(
@@ -254,7 +256,6 @@ def build_dashboard_view(
                 _duration(wait_seconds),
                 "cyan",
                 poll_seconds=wait_seconds,
-                interval_seconds=interval,
             )
         )
 
@@ -286,6 +287,9 @@ def build_dashboard_view(
             ),
         ),
         activity=tuple(activity),
+        symbol=str(session.get("symbol", "—")),
+        interval=str(session.get("interval", "—")),
+        observed_at=str(tick.get("observed_at") or ""),
     )
 
 
