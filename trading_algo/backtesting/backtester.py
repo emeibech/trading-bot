@@ -50,6 +50,12 @@ class Backtester:
         entry_offset: float = 0.0,
         trailing_stop_loss: TrailingStopLoss | None = None,
     ) -> dict:
+        """Simulate closed candles wholly inside the requested UTC range.
+
+        Date-only end values include that day. Earlier candles may initialize
+        indicators but cannot generate trades. Raise RuntimeError if there is
+        no history or no closed candle in range.
+        """
         entry_policy = EntryPolicy(entry_offset)
         risk = PositionRiskManager(trailing_stop_loss, self.strategy)
         interval = normalize_interval(interval)

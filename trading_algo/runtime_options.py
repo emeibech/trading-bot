@@ -142,6 +142,7 @@ class RunOptions:
     )
 
     def build_strategy(self) -> Strategy:
+        """Create a fresh strategy, applying request overrides to registry defaults."""
         registration = STRATEGY_REGISTRY[self.strategy_key]
         params = {
             **registration.default_params,
@@ -157,6 +158,12 @@ class RunOptions:
 
 
 def parse_run_options(payload: Mapping[str, Any] | None) -> RunOptions:
+    """Parse a run without constructing a strategy or contacting Binance.
+
+    Any top-level key outside _RESERVED_TOP_LEVEL_KEYS selects a strategy.
+    Reserve new shared options there so they aren't treated as strategy names.
+    Mode-specific credential checks happen during dispatch.
+    """
     if payload is None:
         payload = {}
 
@@ -288,10 +295,9 @@ def _parse_backtester_args(raw: Any) -> dict[str, Any]:
     has_start = raw.get("start_date") is not None
     has_end = raw.get("end_date") is not None
 
-    if not has_start and has_end:
-        raise ValueError("backtester_args.end_date requires backtester_args.start_date")
-
     if not has_start:
+        if has_end:
+            raise ValueError("backtester_args.end_date requires backtester_args.start_date")
         args = {
             "start_date": _DEFAULT_BACKTEST_START_DATE,
             "end_date": _DEFAULT_BACKTEST_END_DATE,

@@ -184,7 +184,11 @@ class ActiveTradingSessionManager:
             }
 
     def cancel(self, symbol: str | None = None) -> tuple[int, dict]:
-        """Stop every selected loop before attempting any position closure."""
+        """Request shutdown for one symbol or, if omitted, all managed sessions.
+
+        Wait for workers before closing positions. Sessions still running or
+        failing cleanup retain their slots and appear in remaining_sessions.
+        """
         if symbol is not None:
             symbol = symbol.strip().upper()
             if not symbol:

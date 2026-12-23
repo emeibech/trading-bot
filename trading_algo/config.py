@@ -8,6 +8,8 @@ from pathlib import Path
 
 @dataclass
 class AppConfig:
+    """Service settings loaded at startup. Uvicorn loads .env before from_env runs."""
+
     project_dir: Path
     binance_api_key: str = field(default="", repr=False)
     binance_api_secret: str = field(default="", repr=False)
@@ -15,6 +17,7 @@ class AppConfig:
     fee_bps: float = 2.0
     request_timeout_seconds: int = 30
     testnet: bool = False
+    # Accepted for compatibility; live execution uses its own fixed order policy.
     live_prefer_limit_orders: bool = True
     live_limit_order_timeout_seconds: float = 10.0
     live_order_status_poll_seconds: float = 0.5
@@ -36,6 +39,7 @@ class AppConfig:
         mapping: Mapping[str, object],
         project_dir: str | Path | None = None,
     ) -> AppConfig:
+        """Resolve missing or None values from the environment, then defaults."""
         return cls.from_values(
             project_dir=project_dir,
             binance_api_key=mapping.get("BINANCE_API_KEY"),

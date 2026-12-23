@@ -8,6 +8,13 @@ from ..models import Position, SymbolRules
 
 
 class ExchangeAdapter(ABC):
+    """Synchronous market data and trading operations for one market type.
+
+    Candle timestamps and query bounds use Unix milliseconds. A missing
+    order acknowledgement does not prove rejection: reconcile uncertain
+    submissions rather than repeating them.
+    """
+
     @property
     @abstractmethod
     def base_url(self) -> str:

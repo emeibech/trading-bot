@@ -8,15 +8,16 @@ license = "MIT"
 dependencies = [
   "fastapi",
   "uvicorn[standard]",
-  "httpx",
-  "pytest",
-  "pytest-asyncio",
   "pandas",
   "numpy",
   "requests"
 ]
-authors = [
-  { name = "Your Name", email = "you@example.com" },
+
+[project.optional-dependencies]
+test = [
+  "httpx",
+  "pytest",
+  "pytest-asyncio",
 ]
 
 [build-system]

@@ -17,6 +17,8 @@ from ..utils import floor_to_step
 
 
 class PaperBroker:
+    """Track simulated cash, one position and a pending entry for mock or backtest use."""
+
     def __init__(
         self,
         market_type: MarketType,
@@ -52,6 +54,7 @@ class PaperBroker:
         )
 
     def equity(self, mark_price: float | None = None) -> float:
+        """Return marked equity, or cash alone when no mark price is supplied."""
         if self.position is None or mark_price is None:
             return self.cash_balance
 

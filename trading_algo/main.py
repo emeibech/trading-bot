@@ -62,15 +62,9 @@ async def handle(request: Request) -> Response:
     try:
         if mode == "cancel":
             # Cancellation intentionally ignores the request body.
-            symbol = request.query_params.get("symbol")
-            if symbol is not None:
-                symbol = symbol.strip().upper()
-                if not symbol:
-                    raise ValueError("symbol must be a non-empty string")
-
             status, payload = await asyncio.to_thread(
                 cancel_trade_session,
-                symbol,
+                request.query_params.get("symbol"),
             )
         else:
             body = await _read_json_body(request)
@@ -126,19 +120,11 @@ async def _dispatch(
             exchange_req_max_retries=options.exchange_req_max_retries,
         )
 
-    if mode == "mock":
+    if mode in ("mock", "live"):
         return await asyncio.to_thread(
             start_trade_session,
             config,
-            Mode.MOCK,
-            options,
-        )
-
-    if mode == "live":
-        return await asyncio.to_thread(
-            start_trade_session,
-            config,
-            Mode.LIVE,
+            Mode(mode),
             options,
         )
 
@@ -174,7 +160,7 @@ async def _read_json_body(request: Request) -> dict:
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError("request body must be valid UTF-8 JSON") from exc
 
-    # Preserve the original TypeError-to-500 behavior.
+    # Non-object JSON raises TypeError (HTTP 500), unlike malformed JSON (400).
     if not isinstance(payload, dict):
         raise TypeError("request body must be a JSON object")
 
@@ -182,7 +168,6 @@ async def _read_json_body(request: Request) -> dict:
 
 
 def _json_response(status: int, payload: dict) -> Response:
-    # Preserve string conversion for dates, paths, and other custom values.
     body = json.dumps(payload, default=str).encode("utf-8")
 
     return Response(
@@ -261,6 +246,11 @@ def cancel_trade_session(symbol: str | None = None) -> tuple[int, dict]:
 
 
 def run_backtest(config: AppConfig, options: RunOptions) -> dict:
+    """Return a single summary or independent runs with separate session files.
+
+    Each slice starts with fresh strategy and broker state. HTTP results omit
+    the per-trade and equity series returned by Backtester.run.
+    """
     adapter = build_binance_adapter(options.market_type, config)
 
     if options.backtest_interval is None:
@@ -282,7 +272,6 @@ def run_backtest(config: AppConfig, options: RunOptions) -> dict:
         date_range.slices(options.backtest_interval),
         start=1,
     ):
-        # Override only dates, preserving balance and fee settings for each run.
         slice_args = {
             **options.backtester_args,
             **date_slice.backtester_args(),

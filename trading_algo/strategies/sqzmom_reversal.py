@@ -87,7 +87,7 @@ class SqzMomReversalStrategy(Strategy):
         return "sqzmom_reversal"
 
     def warmup_bars(self) -> int:
-        # Momentum warmup is unchanged. Volume readiness is evaluated per row.
+        # Only momentum needs a fixed warm-up; volume readiness depends on timestamps.
         return max(self.length, self.length_kc) * 3
 
     def lookback_bars(self, interval: str) -> int:
@@ -225,7 +225,7 @@ class SqzMomReversalStrategy(Strategy):
         df["volume_ready"] = False
         df["high_volume"] = False
 
-        # Original mode does not require a volume column or historical baseline.
+        # With volume disabled, callers need not supply a volume column.
         if self.volume_mode == "off" or df.empty:
             return
 

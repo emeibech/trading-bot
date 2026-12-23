@@ -123,6 +123,7 @@ class SizingSpec:
     value: float
 
     def fraction(self) -> float:
+        """Interpret pct_balance values above 1 as percentages; 1 means 100%."""
         if self.mode != SizeMode.PCT_BALANCE:
             raise ValueError("fraction() only valid for pct_balance sizing")
         return self.value / 100.0 if self.value > 1.0 else self.value
