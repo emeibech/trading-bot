@@ -17,8 +17,11 @@ python -m trading_algo
 ```
 
 The service listens on `http://127.0.0.1:8080`. Keep it private: the API
-has no authentication. Use one worker because active sessions and their
-symbol reservations are process-local. Mock and backtest need no API keys.
+has no authentication by design. It's meant to be deployed locally and listen 
+only to local request. Use one worker because active sessions and their
+symbol reservations are process-local. Mock and backtest still need API keys to 
+get data from Binance. The binance_credentials parameter, however, is only valid 
+in live mode since its purpose is to allow simultaneous trading with multiple subaccounts.
 
 ## Run a backtest
 
@@ -98,9 +101,8 @@ For `pct_balance`, `0.25` and `25` both mean 25%; **`1` means 100%**, not 1%.
 Simulated futures balance sizing applies leverage to the selected cash fraction.
 
 For example, `"trailing_stop_loss":{"activation_pct":0.02,"pct_from_high":0.01}`
-activates after a 2% favorable move and trails the best close by 1% of entry
-price, independent of leverage. The trail replaces the strategy stop while
-active. Both fractions must be below 1; only activation can be zero.
+activates after a 2% favorable move and trails the best close by 1%, independent of leverage. 
+The trail replaces the strategy stop while active. Both fractions must be below 1; only activation can be zero.
 
 ### Select a strategy
 
